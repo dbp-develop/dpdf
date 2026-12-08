@@ -5346,3 +5346,97 @@ fn sibling_subset_completes_missing_glyphs_instead_of_helvetica() {
     assert_eq!(block.text, "abc", "paragraph reuses sibling subset glyphs");
     assert!(block.base_font.contains("Arial"), "kept the Arial face, got {}", block.base_font);
 }
+
+/// Two lines share one MCID but are separate paragraphs. Rewriting the first must not drop the
+/// shared BDC/EMC — the second line would lose its structure tag.
+#[test]
+fn rewriting_one_paragraph_keeps_a_shared_mcid_on_its_neighbour() {
+    // 80 pt baseline gap: too far to join into one paragraph (max ~2.5 × 12).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 >> BDC (Hello) Tj 0 -80 Td (World) Tj EMC ET");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert!(blocks.len() >= 2, "two paragraphs share one MCID: {blocks:?}");
+    let hello = blocks.iter().position(|b| b.text.contains("Hello")).unwrap();
+    text::rewrite_block(&mut doc, 0, hello, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "World"), "neighbour must keep the shared MCID: {joined}");
+    assert!(joined.contains("/MCID 0"), "{joined}");
+}
+
+/// `/ActualText` on a named `/Properties` entry must be refreshed when the tag is re-wrapped,
+/// not left announcing the old wording.
+#[test]
+fn rewriting_refreshes_named_actual_text_properties() {
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited named"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    // Stale named ActualText would still win over the glyphs and read as "Hello".
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited named", "named ActualText refreshed: {joined}");
+    assert!(joined.contains("/ActualText"), "ActualText must be inlined onto the BDC: {joined}");
+}
+
+/// Missing glyphs spread across several same-face subsets must still take the styled path
+/// (union coverage), not require one sibling that alone has every character.
+#[test]
+fn several_sibling_subsets_together_complete_missing_glyphs() {
+    let content = "BT /F2 10 Tf 72 600 Td (ab) Tj ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F2 5 0 R /F3 6 0 R /F4 7 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        // a,b only (c and d missing).
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 100 /Widths [500 520 0 0] /Encoding /WinAnsiEncoding >>"
+            .into(),
+        // Sibling with c only.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 99 /LastChar 99 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+        // Sibling with d only.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 100 /LastChar 100 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    let edit = text::rewrite_block(&mut doc, 0, 0, Some("abcd"), &Default::default()).unwrap();
+    assert_eq!(edit.substituted, None, "union of siblings must complete without Helvetica");
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(joined.contains("(c)") && joined.contains("(d)"), "both sibling glyphs drawn: {joined}");
+    assert!(joined.contains("/F3") && joined.contains("/F4"), "uses both siblings: {joined}");
+    assert!(!joined.contains("Helvetica") && !joined.contains("/PCEd"), "{joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "abcd");
+}
