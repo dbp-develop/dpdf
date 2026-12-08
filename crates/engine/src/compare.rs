@@ -124,6 +124,29 @@ impl Session {
     }
 }
 
+/// A Word face name from a PDF `/BaseFont`: drop subset tags and style suffixes.
+fn word_face(base_font: &str) -> String {
+    let mut name = base_font.trim();
+    if let Some((_, rest)) = name.split_once('+') {
+        name = rest;
+    }
+    for sep in ['-', ','] {
+        if let Some((face, style)) = name.rsplit_once(sep) {
+            let style = style.to_ascii_lowercase();
+            if matches!(
+                style.as_str(),
+                "bold" | "italic" | "oblique" | "bolditalic" | "boldoblique" | "regular" | "medium" | "light" | "black" | "heavy" | "roman"
+            ) || style.starts_with("bold")
+                || style.starts_with("italic")
+            {
+                name = face;
+            }
+        }
+    }
+    let name = name.strip_suffix("PSMT").or_else(|| name.strip_suffix("MT")).unwrap_or(name);
+    name.trim().to_string()
+}
+
 /// Export a PDF ▸ Word, PowerPoint, HTML or RTF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfficeFormat {
@@ -211,6 +234,7 @@ impl crate::Document {
                             italic: f.contains("italic") || f.contains("oblique"),
                             color: b.color,
                             rotation: b.rotation - f64::from(info.rotation),
+                            font: word_face(&b.base_font),
                         }
                     })
                     .collect();

@@ -21,6 +21,12 @@ Layer L4. Create a PDF (Acrobat's Create a PDF tool), execution plan M10.2:
 - `from_text_escaped(text, …)`: the same for reports PdfCraft generates from documents
   (comment summaries, compare reports): such characters are written as `[U+XXXX]` and the first
   line says so (`ESCAPED_NOTE`).
+- `from_office(name, bytes)`: Word/Excel/PowerPoint/OpenDocument → PDF. Prefers a
+  LibreOffice/`soffice` sidecar on `PATH` for layout-preserving conversion (external process
+  only; AGPL is never linked). When LibreOffice is absent, `.docx` falls back to a built-in
+  OOXML reader that keeps paragraphs, Heading 1/2, basic tables and PNG/JPEG images in
+  reading order on US Letter pages (Helvetica; characters outside WinAnsi become `[U+XXXX]`).
+  Other Office formats without LibreOffice return a clear error.
 
 Every function returns a `pdfcraft_cos::Document`; the caller writes it.
 

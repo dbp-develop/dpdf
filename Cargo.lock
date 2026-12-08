@@ -4063,6 +4063,7 @@ name = "pdfcraft-create"
 version = "2.0.1"
 dependencies = [
  "encoding_rs",
+ "flate2",
  "hayro-syntax",
  "image",
  "pdfcraft-cos",
