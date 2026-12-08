@@ -81,6 +81,8 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     if data.len() < bytes {
         return None;
     }
+    // Trailing bytes after the sample buffer are only dropped on rewrite; keep the flag before truncate.
+    let has_trailing = data.len() > bytes;
     data.truncate(bytes);
     // Image masks: a sample of 0 paints unless /Decode is [1 0]; cleared samples must not paint.
     let clear_bit = if mask {
@@ -89,7 +91,8 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     } else {
         false
     };
-    let mut cleared = 0usize;
+    let mut changed = 0usize;
+    let mut touched = false;
     for j in 0..h {
         // Image space has its origin at the bottom left; row 0 is at the top.
         let v0 = 1.0 - (j + 1) as f64 / h as f64;
@@ -107,26 +110,50 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
             if !rects.iter().any(|r| overlaps(*r, pixel_box, 0.0)) {
                 continue;
             }
-            cleared += 1;
+            touched = true;
             // `bytes * 8` fits, and every bit index is below it, so this arithmetic can't overflow.
             let start = j * row_bits + i * bits_per_pixel;
             for bit in start..start + bits_per_pixel {
                 let (byte, shift) = (bit / 8, 7 - bit % 8);
                 let b = data.get_mut(byte)?;
+                let before = *b;
                 if clear_bit {
                     *b |= 1 << shift;
                 } else {
                     *b &= !(1 << shift);
                 }
+                if *b != before {
+                    changed = changed.saturating_add(1);
+                }
             }
         }
     }
-    if cleared == 0 {
+    // No sample under a mark: leave the original alone (including Alternates outside the mark).
+    if !touched {
+        return Some(None);
+    }
+    // Samples under the mark are already the clear-bit pattern, but rewrite still when the original
+    // keeps recoverable extras that only the rewrite path drops: `/Alternates`, `/DecodeParms`,
+    // `/Metadata` (XMP), `/OPI`, `/PieceInfo`, `/AF`, or trailing decoded payload. Verify counts
+    // those as residue too (document-level sanitize does not strip XObject private data).
+    let needs_rewrite = changed > 0
+        || has_trailing
+        || s.dict.contains(b"Alternates")
+        || s.dict.contains(b"DecodeParms")
+        || s.dict.contains(b"Metadata")
+        || s.dict.contains(b"OPI")
+        || s.dict.contains(b"PieceInfo")
+        || s.dict.contains(b"AF");
+    if !needs_rewrite {
         return Some(None);
     }
     let mut dict = s.dict.clone();
     dict.remove(b"Length");
     dict.remove(b"DecodeParms");
     dict.remove(b"Alternates");
+    dict.remove(b"Metadata");
+    dict.remove(b"OPI");
+    dict.remove(b"PieceInfo");
+    dict.remove(b"AF");
     Some(Some(Stream::flate(dict, &data)))
 }

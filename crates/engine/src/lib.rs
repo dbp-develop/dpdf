@@ -674,8 +674,8 @@ impl Document {
     }
 
     /// Copying or otherwise extracting text and images is allowed (Table 22, bit 5): copying
-    /// selected text, snapshots, Save Image As, exporting. Assistive technology may read the
-    /// content regardless (§7.6.4.2), so reading aloud and accessibility tools don't ask.
+    /// selected text, snapshots, Save Image As, exporting, and rendering pages out of the file.
+    /// Assistive extraction is gated separately by [`Self::allows_accessibility_extraction`].
     pub fn allows_copying(&self) -> bool {
         self.permissions().is_none_or(|p| p.copy())
     }
@@ -683,6 +683,18 @@ impl Document {
     /// [`Self::allows_copying`], as the error to report when it isn't.
     pub fn check_copying(&self) -> Result<(), EditError> {
         if self.allows_copying() { Ok(()) } else { Err(EditError::NotPermitted("copying text and images")) }
+    }
+
+    /// Text access for screen readers and other assistive extraction (Table 22 bit 10), or
+    /// ordinary copying (bit 5). When both bits are clear the file refuses tag text and similar
+    /// paths; bit 10 alone still allows them (§7.6.4.2).
+    pub fn allows_accessibility_extraction(&self) -> bool {
+        self.permissions().is_none_or(|p| p.copy() || p.extract_for_accessibility())
+    }
+
+    /// [`Self::allows_accessibility_extraction`], as the error to report when it isn't.
+    pub fn check_accessibility_extraction(&self) -> Result<(), EditError> {
+        if self.allows_accessibility_extraction() { Ok(()) } else { Err(EditError::NotPermitted("extracting text for accessibility")) }
     }
 
     /// Page changes (insert, delete, rotate, move, extract) are allowed.

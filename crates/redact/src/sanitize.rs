@@ -188,7 +188,13 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
             new_list[i] = Object::Ref(doc.add(Object::Stream(pdfcraft_cos::Stream::flate(dict, &bytes))));
             changed = true;
         }
-        if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
+        if changed
+            || !out.xobjects.is_empty()
+            || !out.replaced.is_empty()
+            || !out.replaced_shadings.is_empty()
+            || !out.replaced_patterns.is_empty()
+            || !out.patterns.is_empty()
+        {
             // Pin inherited resources before replacing them. When no page still inherits the
             // original holder, retiring it also retires descriptions no longer used anywhere.
             crate::localize_resources(doc, &[pi])?;
@@ -205,6 +211,27 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
                     xo.set(n.clone(), Object::Ref(*r));
                 }
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
+            }
+            if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
+                let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                let replacements: Vec<(Vec<u8>, pdfcraft_cos::ObjRef)> = out.patterns.iter().map(|p| (p.name.clone(), p.obj)).collect();
+                let soft: Vec<Vec<u8>> = out.candidate_pattern_dooms.iter().map(|c| c.name.clone()).collect();
+                let removed = crate::interp::install_patterns(doc, &mut pat, &replacements, &out.replaced_patterns, &res, &page_content, &soft)?;
+                crate::interp::commit_candidate_pattern_dooms(doc, &out.candidate_pattern_dooms, &removed, &mut doomed);
+                if pat.is_empty() {
+                    res.remove(b"Pattern");
+                } else {
+                    res.set(b"Pattern".to_vec(), Object::Dict(pat));
+                }
+            }
+            if !out.replaced_shadings.is_empty() {
+                let mut sh = res.get(b"Shading").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                crate::interp::install_shadings(&mut sh, &out.replaced_shadings);
+                if sh.is_empty() {
+                    res.remove(b"Shading");
+                } else {
+                    res.set(b"Shading".to_vec(), Object::Dict(sh));
+                }
             }
             retired_properties.extend(crate::interp::prune_properties(doc, &mut res, &page_content)?);
             doc.update_dict(page.obj, |d| {
@@ -313,6 +340,7 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
         .collect();
     for p in pdfcraft_model::pages(doc) {
         let list = annots_of(doc, &p.dict);
+        let before_refs: Vec<Option<ObjRef>> = list.iter().map(Object::as_ref).collect();
         let mut kept = Vec::new();
         for a in list {
             let Some(r) = a.as_ref() else {
@@ -335,19 +363,30 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
         let private = which.contains(&Hidden::PrivateData);
         let metadata = which.contains(&Hidden::Metadata);
         let actions = which.contains(&Hidden::LinksActionsScripts);
+        let page = doc.get(p.obj).as_dict().cloned().unwrap_or_default();
+        let annots_changed = kept.iter().map(Object::as_ref).ne(before_refs) || (kept.is_empty() && page.contains(b"Annots"));
+        let strip_private = private && page.contains(b"PieceInfo");
+        let strip_metadata = metadata && page.contains(b"Metadata");
+        let strip_actions = actions && page.contains(b"AA");
+        // Skip no-op rewrites: Apply Redaction chains this path and must not touch every page.
+        if !annots_changed && !strip_private && !strip_metadata && !strip_actions {
+            continue;
+        }
         doc.update_dict(p.obj, |d| {
-            if kept.is_empty() {
-                d.remove(b"Annots");
-            } else {
-                d.set(b"Annots".to_vec(), Object::Array(kept));
+            if annots_changed {
+                if kept.is_empty() {
+                    d.remove(b"Annots");
+                } else {
+                    d.set(b"Annots".to_vec(), Object::Array(kept));
+                }
             }
-            if private {
+            if strip_private {
                 d.remove(b"PieceInfo");
             }
-            if metadata {
+            if strip_metadata {
                 d.remove(b"Metadata");
             }
-            if actions {
+            if strip_actions {
                 d.remove(b"AA");
             }
         })?;

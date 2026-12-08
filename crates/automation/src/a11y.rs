@@ -232,7 +232,7 @@ impl Automation {
 
     pub(crate) fn accessibility_autotag_preview(&self, a: &Args) -> Result<Value> {
         let page = self.page(a)?;
-        let preview = self.doc(a)?.autotag_preview(page).map_err(failed)?;
+        let preview = self.doc_for_accessibility(a)?.autotag_preview(page).map_err(failed)?;
         let candidates: Vec<Value> = preview
             .candidates
             .into_iter()
@@ -435,7 +435,7 @@ impl Automation {
     }
 
     pub(crate) fn accessibility_figures(&self, a: &Args) -> Result<Value> {
-        let doc = self.doc(a)?;
+        let doc = self.doc_for_accessibility(a)?;
         let list: Vec<Value> = doc
             .figures()
             .iter()
@@ -456,12 +456,12 @@ impl Automation {
     pub(crate) fn accessibility_set_alt(&mut self, a: &Args) -> Result<Value> {
         let figure = u32::try_from(a.int("figure")?)
             .map_err(|_| ToolError::InvalidArgs("figure must be a figure number from accessibility_figures".into()))?;
+        let id = self.doc_for_accessibility(a)?.id;
         let edit = if a.opt_bool("decorative")?.unwrap_or(false) {
             pdfcraft_engine::Edit::MarkDecorative { figure }
         } else {
             pdfcraft_engine::Edit::SetAltText { figure, alt: a.opt_str("alt")?.map(str::to_owned) }
         };
-        let id = self.doc(a)?.id;
         self.session.apply(id, edit).map_err(failed)?;
         self.accessibility_figures(a)
     }
@@ -485,8 +485,11 @@ impl Automation {
             .opt_int("max_depth")?
             .map(|d| usize::try_from(d).map_err(|_| ToolError::InvalidArgs("max_depth must be 0 or more".into())))
             .transpose()?;
-        let matching: Vec<_> = self
-            .doc(a)?
+        let doc = self.doc(a)?;
+        // Table 22 bits 5 and 10: listing stays (object graph / structure), but title /
+        // ActualText / Alt are assistive extraction — withhold them when both bits are clear.
+        let withhold_text = !doc.allows_accessibility_extraction();
+        let matching: Vec<_> = doc
             .tags()
             .into_iter()
             .filter(|t| types.as_ref().is_none_or(|ty| ty.contains(&t.kind.as_str())))
@@ -503,7 +506,9 @@ impl Automation {
                 json!({
                     "object": t.object.num, "generation": t.object.generation, "type": t.kind,
                     "parent": t.parent.map(|p| json!({ "object": p.num, "generation": p.generation })), "depth": t.depth,
-                    "title": t.title, "actual_text": t.actual_text, "alternate_text": t.alt,
+                    "title": if withhold_text { None } else { t.title },
+                    "actual_text": if withhold_text { None } else { t.actual_text },
+                    "alternate_text": if withhold_text { None } else { t.alt },
                     "language": t.language, "page": t.page.map(|p| p + 1),
                 })
             })
@@ -515,7 +520,8 @@ impl Automation {
         let object = u32::try_from(a.int("object")?).map_err(|_| ToolError::InvalidArgs("object must be a positive tag object number".into()))?;
         let generation =
             u16::try_from(a.int("generation")?).map_err(|_| ToolError::InvalidArgs("generation must be a PDF object generation".into()))?;
-        let content = self.doc(a)?.tag_content(pdfcraft_cos::ObjRef { num: object, generation }).map_err(failed)?;
+        // Table 22 bit 10 (or bit 5): refuse when both copy and accessibility extraction are off.
+        let content = self.doc_for_accessibility(a)?.tag_content(pdfcraft_cos::ObjRef { num: object, generation }).map_err(failed)?;
         Ok(
             json!({ "count": content.len(), "content": content.into_iter().map(|item| json!({ "page": item.page.map(|p| p + 1), "mcid": item.mcid, "text": item.text })).collect::<Vec<_>>() }),
         )

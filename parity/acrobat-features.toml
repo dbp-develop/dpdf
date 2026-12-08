@@ -5404,8 +5404,8 @@ milestone = "M8"
 status = "shipped"
 commands = ["protect.password"]
 tools = ["doc_protect"]
-evidence = ["crates/ui-egui/tests/ui_group/protect.rs::editing_restrictions_via_advanced_options", "crates/engine/src/tests.rs::permissions_password_restricts_others_but_not_this_session"]
-notes = "Advanced Options: printing (none/low/high), changes (5 levels), copying, screen readers"
+evidence = ["crates/ui-egui/tests/ui_group/protect.rs::editing_restrictions_via_advanced_options", "crates/engine/src/tests.rs::permissions_password_restricts_others_but_not_this_session", "crates/engine/src/tests.rs::copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner", "crates/automation/tests/automation.rs::protecting_through_tools", "crates/automation/tests/automation.rs::accessibility_tag_content_honours_bit_10"]
+notes = "Advanced Options: printing (none/low/high), changes (5 levels), copying, screen readers. Bit 5 gates text/image export, page_render and render_pixels; text_find withholds match characters when copying is off; bit 10 gates accessibility_tag_content when bit 5 is also clear."
 
 [[feature]]
 id = "protect.encryption-level"
@@ -5680,8 +5680,8 @@ milestone = "M8"
 status = "shipped"
 commands = ["redact.apply"]
 tools = ["redact_apply"]
-evidence = ["crates/ui-egui/tests/ui_group/redact.rs::marking_applying_and_clearing", "crates/engine/src/tests.rs::redaction_marks_apply_for_good_and_undo", "crates/automation/tests/automation.rs::redacting_through_tools", "crates/engine/src/tests.rs::redaction_is_refused_when_the_page_still_shows_text_under_a_mark", "crates/redact/src/tests.rs::redacted_xobjects_do_not_survive_through_inherited_or_shared_resources"]
-notes = "confirmation; one undo step; next save is a full rewrite. Refused, with nothing changed, when the page still shows text under a mark afterwards: text whose font is set through an ExtGState or taken by a form from its caller, some predefined CMaps and rotated Type 3 fonts are not removed yet, so those documents cannot be redacted. Removed images and forms are unlinked from page-tree resources (own, inherited or shared), not yet from a form's own resources, annotation appearances or patterns"
+evidence = ["crates/ui-egui/tests/ui_group/redact.rs::marking_applying_and_clearing", "crates/engine/src/tests.rs::redaction_marks_apply_for_good_and_undo", "crates/automation/tests/automation.rs::redacting_through_tools", "crates/engine/src/tests.rs::redaction_is_refused_when_the_page_still_shows_text_under_a_mark", "crates/redact/src/tests.rs::redacted_xobjects_do_not_survive_through_inherited_or_shared_resources", "crates/redact/src/tests.rs::tiling_pattern_text_under_a_mark_does_not_survive", "crates/redact/src/tests.rs::apply_scrubs_metadata_bookmarks_attachments_and_private_data"]
+notes = "confirmation; one undo step; next save is a full rewrite. Refused, with nothing changed, when the page still shows text under a mark afterwards: text whose font is set through an ExtGState or taken by a form from its caller, some predefined CMaps and rotated Type 3 fonts are not removed yet, so those documents cannot be redacted. Removed images, forms, tiling patterns and shadings are unlinked from page-tree resources (own, inherited or shared). Apply also clears metadata, bookmarks, attachments and private application data; other Remove Hidden categories (comments outside marks, form fields, hidden text/layers, links/scripts) stay until that dialog. Annotation appearances are not yet walked."
 
 [[feature]]
 id = "protect.redact-glyph-removal"
@@ -5716,8 +5716,8 @@ milestone = "M8"
 status = "shipped"
 commands = ["redact.apply"]
 tools = ["redact_apply"]
-evidence = ["crates/redact/src/tests.rs::vectors_are_removed_or_clipped_and_inline_images_go"]
-notes = "covered paths removed, others clipped; shadings clipped"
+evidence = ["crates/redact/src/tests.rs::vectors_are_removed_or_clipped_and_inline_images_go", "crates/redact/src/tests.rs::shadings_under_a_mark_are_removed_not_only_clipped"]
+notes = "covered paths removed, others clipped; shadings under a mark are dropped (not merely clipped) so samples cannot survive"
 
 [[feature]]
 id = "protect.redact-annots-fields"
@@ -5752,8 +5752,8 @@ milestone = "M8"
 status = "shipped"
 commands = ["redact.apply"]
 tools = ["redact_apply"]
-evidence = ["crates/redact/src/tests.rs::unreadable_content_fails_closed", "crates/engine/src/tests.rs::redaction_marks_apply_for_good_and_undo"]
-notes = "re-reads redacted pages; residue or unreadable content fails the whole operation"
+evidence = ["crates/redact/src/tests.rs::unreadable_content_fails_closed", "crates/engine/src/tests.rs::redaction_marks_apply_for_good_and_undo", "crates/redact/src/tests.rs::verify_counts_image_xobjects_under_a_mark", "crates/redact/src/tests.rs::tiling_pattern_text_under_a_mark_does_not_survive"]
+notes = "re-reads redacted pages; glyphs, inline images, image XObjects, tiling-pattern content and shadings under a mark count as residue; residue or unreadable content fails the whole operation"
 
 [[feature]]
 id = "protect.redact-filename-suffix"
