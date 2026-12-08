@@ -2634,6 +2634,56 @@ fn form_pieceinfo_stripped_when_mark_hits_bbox_but_content_unchanged() {
     }
 }
 
+/// Sanitize HiddenText/HiddenLayers must not treat form `/PieceInfo` as residue or strip it
+/// (Bugbot r4849311926): `everywhere()` content passes use empty mark rects.
+#[test]
+fn sanitize_hidden_passes_do_not_strip_form_pieceinfo() {
+    use crate::sanitize::{Hidden, remove_hidden, scan};
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /PieceInfo << /App << /Private (KEEP_FORM_SANITIZE_PIECE) >> >> /AF [8 0 R]",
+        b"BT /F1 10 Tf 10 50 Td (VisibleFormText) Tj ET",
+    );
+    let mut doc = one_page(
+        b"/Fm1 Do BT /F1 10 Tf 10 200 Td (Visible) Tj ET",
+        "/XObject << /Fm1 7 0 R >>",
+        vec![form, stream("/Type /EmbeddedFile", b"KEEP_FORM_SANITIZE_AF")],
+    );
+    let counts: std::collections::HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert_eq!(counts.get(&Hidden::HiddenText).copied().unwrap_or(0), 0, "PieceInfo must not inflate HiddenText scan: {counts:?}");
+    assert_eq!(counts.get(&Hidden::HiddenLayers).copied().unwrap_or(0), 0, "PieceInfo must not inflate HiddenLayers scan: {counts:?}");
+    // Nothing selected to remove is fine — the bug was false residue / silent strip.
+    match remove_hidden(&mut doc, &[Hidden::HiddenText, Hidden::HiddenLayers]) {
+        Ok(_) | Err(RedactError::NothingToApply) => {}
+        Err(e) => panic!("unexpected sanitize error: {e:?}"),
+    }
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        bytes.windows(b"KEEP_FORM_SANITIZE_PIECE".len()).any(|w| w == b"KEEP_FORM_SANITIZE_PIECE"),
+        "sanitize HiddenText/Layers stripped form PieceInfo"
+    );
+    assert!(
+        bytes.windows(b"KEEP_FORM_SANITIZE_AF".len()).any(|w| w == b"KEEP_FORM_SANITIZE_AF"),
+        "sanitize HiddenText/Layers stripped form AF payload"
+    );
+}
+
+/// Tiling pattern under a mark with private extras but no cell-operator residue must still
+/// count verify residue (Bugbot r4849311933).
+#[test]
+fn tiling_pattern_private_extras_count_verify_residue() {
+    // Empty tiling cell under the mark; PieceInfo would otherwise skip Verify residue.
+    let pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /PieceInfo << /App << /Private (LEAK_TILE_PIECEINFO) >> >>",
+        b"",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn 0 0 100 100 re f", "/Pattern << /P1 7 0 R >>", vec![pat]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]]) >= 1, "verify must count tiling PieceInfo as residue under a mark");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"LEAK_TILE_PIECEINFO".len()).any(|w| w == b"LEAK_TILE_PIECEINFO"), "tiling PieceInfo survived under-mark rewrite");
+}
+
 /// Soft keep for replacement-less names must not spare hard `doom_pattern_entry` cases: a Type 2
 /// shading pattern stays unlinked even when surviving content outside the mark still paints it
 /// (Bugbot r4849129770). Soft-keep-all would leave the secret samples linked.

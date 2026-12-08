@@ -2037,9 +2037,11 @@ fn xobject(
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
-            // Mark hit this form's BBox (or cover_all). Mirror image `needs_rewrite`: private
-            // extras force a strip even when operators are unchanged.
-            let strip_private = xobject_has_private_extras(&s.dict);
+            // Force-strip private extras only under a redaction mark (non-empty rects) or tiling
+            // `cover_all` — not sanitize HiddenText/HiddenLayers content passes (`everywhere()`
+            // via hidden_* with empty rects), which must not false-report or strip PieceInfo/AF.
+            let under_mark = scope.cover_all || !scope.rects.is_empty();
+            let strip_private = under_mark && xobject_has_private_extras(&s.dict);
             if scope.mode == Mode::Verify {
                 if strip_private {
                     out.residue = out.residue.saturating_add(1);
@@ -2368,6 +2370,11 @@ fn rewrite_pattern(
     out.tag_changes.extend(inner.tag_changes);
     out.error = inner.error.or(out.error.take());
     if scope.mode == Mode::Verify {
+        // Mirror image/form: private extras on a tiling cell under a mark are residue even when
+        // the cell stream has no operator residue (Apply always rewrites through the strip helper).
+        if xobject_has_private_extras(&stream_dict) {
+            out.residue = out.residue.saturating_add(1);
+        }
         return;
     }
     let new_data = inner.streams.into_iter().next().flatten().unwrap_or_default();
