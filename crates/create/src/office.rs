@@ -787,19 +787,39 @@ fn looks_like_ooxml_zip_bytes(data: &[u8]) -> bool {
     // Prefer central-directory / full ZIP parse so a large leading entry cannot hide OPC roots
     // past a fixed byte window.
     let entries = read_zip(data);
-    for entry in entries.iter().take(MAX_NESTED_ZIP_NAMES) {
+    let mut entry_i = 0usize;
+    for entry in &entries {
+        if entry_i >= MAX_NESTED_ZIP_NAMES {
+            // Cap hit without an OPC match — fail closed (do not treat as non-OOXML).
+            return true;
+        }
         if zip_entry_name_looks_like_opc_root(&entry.name) {
             return true;
         }
+        entry_i = entry_i.saturating_add(1);
+    }
+    if entries.len() > MAX_NESTED_ZIP_NAMES {
+        return true;
     }
     // Also walk central-directory / local header names without relying on inflate success.
-    for name in zip_entry_names_capped(data, MAX_NESTED_ZIP_NAMES) {
-        if zip_entry_name_looks_like_opc_root(&name) {
+    let names = zip_entry_names_capped(data, MAX_NESTED_ZIP_NAMES);
+    for name in &names {
+        if zip_entry_name_looks_like_opc_root(name) {
             return true;
         }
     }
+    let declared = zip_declared_entry_count(data).unwrap_or(0);
+    // Cap hit, or EOCD reports more entries than we inspected, without OPC roots — refuse.
+    if names.len() >= MAX_NESTED_ZIP_NAMES || (declared > names.len() && declared > 0) {
+        return true;
+    }
     // Ambiguous PK archive we could not classify as non-Office — fail closed in nested-part context.
-    entries.is_empty()
+    entries.is_empty() && names.is_empty()
+}
+
+fn zip_declared_entry_count(bytes: &[u8]) -> Option<usize> {
+    let eocd = find_zip_eocd(bytes)?;
+    u16_from_le(bytes, eocd.saturating_add(10)).map(|n| n as usize)
 }
 
 fn zip_entry_name_looks_like_opc_root(name: &str) -> bool {
@@ -2836,6 +2856,37 @@ mod tests {
         let mut outer_central = Vec::new();
         store_entry(&mut outer, &mut outer_central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
         store_entry(&mut outer, &mut outer_central, "word/afchunk_hidden", &zip);
+        let outer_zip = finish_zip(&mut outer, &mut outer_central, 2);
+        assert!(scrub_office_package(&outer_zip).is_none());
+    }
+
+    #[test]
+    fn ooxml_zip_sniff_fails_closed_when_name_cap_hides_opc_roots() {
+        // 512 benign names then Content_Types — the capped scan must refuse, not allow.
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        let mut count = 0u16;
+        for i in 0..MAX_NESTED_ZIP_NAMES {
+            store_entry(&mut out, &mut central, &format!("pad/p{i}.bin"), b"x");
+            count = count.saturating_add(1);
+        }
+        store_entry(
+            &mut out,
+            &mut central,
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        count = count.saturating_add(1);
+        store_entry(&mut out, &mut central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        count = count.saturating_add(1);
+        let zip = finish_zip(&mut out, &mut central, count);
+        assert!(looks_like_ooxml_zip_bytes(&zip), "cap without OPC match must fail closed");
+        assert!(part_looks_like_nested_office_package("word/afchunk_many", &zip));
+
+        let mut outer = Vec::new();
+        let mut outer_central = Vec::new();
+        store_entry(&mut outer, &mut outer_central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        store_entry(&mut outer, &mut outer_central, "word/afchunk_many", &zip);
         let outer_zip = finish_zip(&mut outer, &mut outer_central, 2);
         assert!(scrub_office_package(&outer_zip).is_none());
     }
