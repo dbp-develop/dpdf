@@ -306,6 +306,29 @@ fn tiling_pattern_text_under_a_mark_does_not_survive() {
     assert_eq!(under(&mut saved, 0, &[[0.0, 0.0, 300.0, 300.0]]), 0);
 }
 
+/// Pattern colour selected for text painting must also be rewritten/doomed when the shown text is
+/// removed under a mark.
+#[test]
+fn pattern_coloured_text_under_a_mark_does_not_survive() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (REDPATTERNTEXTSECRET) Tj ET",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn BT /F1 10 Tf 10 100 Td (SECRET) Tj ET", "/Pattern << /P1 7 0 R >>", vec![pattern]);
+    assert!(under(&mut doc, 0, &[[5.0, 95.0, 60.0, 112.0]]) >= 1, "verify sees the pattern-coloured text before apply");
+    mark(&mut doc, 0, &[[5.0, 95.0, 60.0, 112.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"REDPATTERNTEXTSECRET".len()).any(|w| w == b"REDPATTERNTEXTSECRET"), "pattern text survived the save");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(
+        res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))),
+        "pattern resource stayed linked after redacting only text"
+    );
+}
+
 /// Shadings under a mark are dropped (not only clipped) so samples cannot survive.
 #[test]
 fn shadings_under_a_mark_are_removed_not_only_clipped() {
@@ -668,6 +691,29 @@ fn a_hidden_layers_image_does_not_survive_through_inherited_resources() {
     assert!(done.iter().any(|(h, n)| *h == Hidden::HiddenLayers && *n > 0), "{done:?}");
     let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
     assert!(!bytes.windows(16).any(|w| w == b"HIDDENLAYERIMAGE"), "the off layer's image survived the save");
+}
+
+/// Hidden-text/layer sanitizing must not treat every visible shading as hidden just because no
+/// rects are in scope.
+#[test]
+fn sanitizing_hidden_information_keeps_visible_shadings() {
+    use crate::sanitize::{Hidden, remove_hidden};
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /L1 7 0 R >> /Shading << /Vis 8 0 R /Hidden 9 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 10 Tf 10 100 Td (Visible) Tj 3 Tr (Hidden) Tj 0 Tr ET /Vis sh /OC /L1 BDC /Hidden sh EMC"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /OCG /Name (Secret layer) >>".to_vec(),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_vec(),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [1 1 0] /N 1 >> /OC 7 0 R >>".to_vec(),
+    ]);
+    let done = remove_hidden(&mut doc, &[Hidden::HiddenText, Hidden::HiddenLayers]).unwrap();
+    assert!(done.iter().any(|(h, n)| *h == Hidden::HiddenText && *n > 0), "{done:?}");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"/Vis"), "visible shading resource was removed");
+    assert!(!bytes.windows(6).any(|w| w == b"/Hidden"), "hidden-layer shading resource survived");
 }
 
 #[test]
@@ -1615,6 +1661,30 @@ fn unselected_pages_keep_inherited_forms() {
     let mut saved = reopen(&doc);
     assert_eq!(under(&mut saved, 0, &[[0.0, 190.0, 300.0, 220.0]]), 0);
     assert_eq!(under(&mut saved, 1, &[[0.0, 190.0, 300.0, 220.0]]), 6);
+}
+
+#[test]
+fn unredacted_pages_keep_shared_pattern_and_shading_resources() {
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /Resources << /Pattern << /P1 7 0 R >> /Shading << /Sh1 8 0 R >> >> >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 6 0 R >>".to_vec(),
+        stream("", b"/Pattern cs /P1 scn 0 0 300 300 re f /Sh1 sh"),
+        stream("", b"/Pattern cs /P1 scn 0 0 300 300 re f /Sh1 sh"),
+        b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>".to_vec(),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [1 1 0] /N 1 >> >>".to_vec(),
+    ]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, Some(&[0])).unwrap();
+    let saved = reopen(&doc);
+    let page2 = &pdfcraft_model::pages(&saved)[1];
+    let resources = saved.resolve(page2.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(saved.resolve(resources.get(b"Pattern").unwrap()).as_dict().unwrap().contains(b"P1"));
+    assert!(saved.resolve(resources.get(b"Shading").unwrap()).as_dict().unwrap().contains(b"Sh1"));
+    let content = content(&saved, 1);
+    assert!(content.contains("/P1 scn"), "{content}");
+    assert!(content.contains("/Sh1 sh"), "{content}");
 }
 
 /// A page tree of `n` pages that all draw form /Fm and inherit a direct `/Resources` from the root.

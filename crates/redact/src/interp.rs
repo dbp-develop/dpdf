@@ -267,6 +267,148 @@ fn content_draws(doc: &Document, content: &[Vec<u8>], xo: &Dict, name: &[u8], de
     Some(false)
 }
 
+fn content_uses_named_resource(
+    doc: &Document,
+    content: &[Vec<u8>],
+    xo: &Dict,
+    name: &[u8],
+    depth: usize,
+    seen: &mut HashSet<ObjRef>,
+    matches: fn(&Op, &[u8]) -> bool,
+) -> Option<bool> {
+    let joined = Pieces::join(content);
+    let ops = joined.parse().ops;
+    if ops.iter().any(|op| matches(op, name)) {
+        return Some(true);
+    }
+    for op in ops.iter().filter(|op| op.is("Do")) {
+        let Some(n) = op.name(0) else { continue };
+        let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
+        let obj = doc.get(r);
+        let Object::Stream(s) = &*obj else { continue };
+        if s.dict.name(b"Subtype") != Some(b"Form") || s.dict.contains(b"Resources") || !seen.insert(r) {
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let Ok(data) = s.decoded() else { return None };
+        match content_uses_named_resource(doc, std::slice::from_ref(&data), xo, name, depth + 1, seen, matches) {
+            Some(false) => {}
+            other => return other,
+        }
+    }
+    Some(false)
+}
+
+fn content_uses_pattern(
+    doc: &Document,
+    content: &[Vec<u8>],
+    resources: &Dict,
+    name: &[u8],
+    depth: usize,
+    seen: &mut HashSet<ObjRef>,
+) -> Option<bool> {
+    let joined = Pieces::join(content);
+    let ops = joined.parse().ops;
+    let color_spaces = res_dict(doc, resources, b"ColorSpace");
+    let xo = res_dict(doc, resources, b"XObject");
+    let mut fill_pattern = false;
+    let mut stroke_pattern = false;
+    let mut fill_name: Option<Vec<u8>> = None;
+    let mut stroke_name: Option<Vec<u8>> = None;
+    let mut render_mode = 0i64;
+    for op in &ops {
+        match op.op.as_slice() {
+            b"CS" | b"cs" => {
+                let pattern = is_pattern_color_space(doc, op, &color_spaces);
+                if op.is("CS") {
+                    stroke_pattern = pattern;
+                    if !pattern {
+                        stroke_name = None;
+                    }
+                } else {
+                    fill_pattern = pattern;
+                    if !pattern {
+                        fill_name = None;
+                    }
+                }
+            }
+            b"SCN" | b"scn" => {
+                let selected = op.operands.iter().rev().find_map(Object::as_name).map(|n| n.to_vec());
+                if op.is("SCN") {
+                    stroke_name = selected;
+                } else {
+                    fill_name = selected;
+                }
+            }
+            b"G" | b"RG" | b"K" => {
+                stroke_pattern = false;
+                stroke_name = None;
+            }
+            b"g" | b"rg" | b"k" => {
+                fill_pattern = false;
+                fill_name = None;
+            }
+            b"Tr" => {
+                render_mode = op.num(0).unwrap_or(0.0) as i64;
+            }
+            b"Tj" | b"TJ" | b"'" | b"\"" => {
+                let fill = matches!(render_mode, 0 | 2 | 4 | 6);
+                let stroke = matches!(render_mode, 1 | 2 | 5 | 6);
+                let paints_text = match op.op.as_slice() {
+                    b"TJ" => op
+                        .operands
+                        .first()
+                        .and_then(Object::as_array)
+                        .is_some_and(|a| a.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty()))),
+                    _ => op.operands.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty())),
+                };
+                if paints_text
+                    && ((fill && fill_pattern && fill_name.as_deref() == Some(name))
+                        || (stroke && stroke_pattern && stroke_name.as_deref() == Some(name)))
+                {
+                    return Some(true);
+                }
+            }
+            b"S" | b"s" if stroke_pattern && stroke_name.as_deref() == Some(name) => {
+                return Some(true);
+            }
+            b"f" | b"F" | b"f*" if fill_pattern && fill_name.as_deref() == Some(name) => {
+                return Some(true);
+            }
+            b"B" | b"B*" | b"b" | b"b*"
+                if (fill_pattern && fill_name.as_deref() == Some(name)) || (stroke_pattern && stroke_name.as_deref() == Some(name)) =>
+            {
+                return Some(true);
+            }
+            b"Do" => {
+                let Some(n) = op.name(0) else { continue };
+                let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
+                let obj = doc.get(r);
+                let Object::Stream(s) = &*obj else { continue };
+                if s.dict.name(b"Subtype") != Some(b"Form") || s.dict.contains(b"Resources") || !seen.insert(r) {
+                    continue;
+                }
+                if depth >= MAX_DEPTH {
+                    return None;
+                }
+                let Ok(data) = s.decoded() else { return None };
+                match content_uses_pattern(doc, std::slice::from_ref(&data), resources, name, depth + 1, seen) {
+                    Some(false) => {}
+                    other => return other,
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
+fn content_uses_shading(doc: &Document, content: &[Vec<u8>], xo: &Dict, name: &[u8], depth: usize, seen: &mut HashSet<ObjRef>) -> Option<bool> {
+    content_uses_named_resource(doc, content, xo, name, depth, seen, |op, wanted| op.is("sh") && op.name(0) == Some(wanted))
+}
+
 /// Unlink the XObjects a rewrite dropped or replaced (`doomed`) from every page-tree resource
 /// dictionary that still names them. The rewritten page has its own pruned /Resources, but the
 /// originals stay reachable, and so stay in a full-rewrite save, when:
@@ -353,13 +495,24 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
             }
         }
         if pruned {
-            res.set(b"XObject".to_vec(), Object::Dict(xo));
+            res.set(b"XObject".to_vec(), Object::Dict(xo.clone()));
         }
-        // Doomed patterns/shadings under a mark must drop even when `scn`/`sh` still names them:
-        // leaving the entry keeps samples reachable after a full save. Always unlink.
         for n in &pattern_names {
-            pattern_dict.remove(n);
-            pruned = true;
+            let mut used = Some(false);
+            for content in &contents {
+                used = content_uses_pattern(doc, content, &res, n, 0, &mut HashSet::new());
+                if used != Some(false) {
+                    break;
+                }
+            }
+            match used {
+                Some(true) => {}
+                Some(false) => {
+                    pattern_dict.remove(n);
+                    pruned = true;
+                }
+                None => return Err(RedactError::Residue(1)),
+            }
         }
         if !pattern_names.is_empty() || res.get(b"Pattern").is_some() {
             if pattern_dict.is_empty() {
@@ -369,8 +522,21 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
             }
         }
         for n in &shading_names {
-            shading_dict.remove(n);
-            pruned = true;
+            let mut used = Some(false);
+            for content in &contents {
+                used = content_uses_shading(doc, content, &xo, n, 0, &mut HashSet::new());
+                if used != Some(false) {
+                    break;
+                }
+            }
+            match used {
+                Some(true) => {}
+                Some(false) => {
+                    shading_dict.remove(n);
+                    pruned = true;
+                }
+                None => return Err(RedactError::Residue(1)),
+            }
         }
         if !shading_names.is_empty() || res.get(b"Shading").is_some() {
             if shading_dict.is_empty() {
@@ -466,7 +632,7 @@ fn unlink_nested_resources(doc: &mut Document, holders: &[ObjRef], doomed: &Hash
                         if !property_names.is_empty() {
                             return Err(error);
                         }
-                        let pruned = prune_doomed_entries(doc, &mut res, doomed);
+                        let pruned = prune_unused_doomed_entries(doc, &mut res, doomed, &[])?;
                         if pruned {
                             doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
                         }
@@ -474,7 +640,7 @@ fn unlink_nested_resources(doc: &mut Document, holders: &[ObjRef], doomed: &Hash
                         continue;
                     }
                 };
-                let mut pruned = prune_doomed_entries(doc, &mut res, doomed);
+                let mut pruned = prune_unused_doomed_entries(doc, &mut res, doomed, &content)?;
                 if !property_names.is_empty() {
                     pruned |= prune_retired_properties(doc, &mut res, &property_names, std::slice::from_ref(&content))?;
                 }
@@ -488,26 +654,69 @@ fn unlink_nested_resources(doc: &mut Document, holders: &[ObjRef], doomed: &Hash
     Ok(())
 }
 
-/// Drop `/XObject`, `/Pattern`, and `/Shading` entries whose value is a doomed indirect ref.
-fn prune_doomed_entries(doc: &Document, res: &mut Dict, doomed: &HashSet<ObjRef>) -> bool {
+/// Drop doomed entries from this holder only when its surviving content no longer uses them.
+fn prune_unused_doomed_entries(doc: &Document, res: &mut Dict, doomed: &HashSet<ObjRef>, content: &[Vec<u8>]) -> Result<bool, CosError> {
     let mut pruned = false;
-    for key in [b"XObject".as_slice(), b"Pattern", b"Shading"] {
-        let mut dict = res_dict(doc, res, key);
-        let names: Vec<Vec<u8>> = dict.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
-        if names.is_empty() {
-            continue;
-        }
-        for n in names {
-            dict.remove(&n);
-            pruned = true;
-        }
-        if dict.is_empty() {
-            res.remove(key);
-        } else {
-            res.set(key.to_vec(), Object::Dict(dict));
+    let mut xo = res_dict(doc, res, b"XObject");
+    let doomed_xo: Vec<Vec<u8>> = xo.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
+    for name in doomed_xo {
+        match content_draws(doc, content, &xo, &name, 0, &mut HashSet::new()) {
+            Some(true) => {}
+            Some(false) => {
+                xo.remove(&name);
+                pruned = true;
+            }
+            None => return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared XObject resources".into() }),
         }
     }
-    pruned
+    if !xo.is_empty() || res.get(b"XObject").is_some() {
+        if xo.is_empty() {
+            res.remove(b"XObject");
+        } else {
+            res.set(b"XObject".to_vec(), Object::Dict(xo.clone()));
+        }
+    }
+    let mut patterns = res_dict(doc, res, b"Pattern");
+    let doomed_patterns: Vec<Vec<u8>> =
+        patterns.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
+    for name in doomed_patterns {
+        match content_uses_pattern(doc, content, res, &name, 0, &mut HashSet::new()) {
+            Some(true) => {}
+            Some(false) => {
+                patterns.remove(&name);
+                pruned = true;
+            }
+            None => return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared pattern resources".into() }),
+        }
+    }
+    if !patterns.is_empty() || res.get(b"Pattern").is_some() {
+        if patterns.is_empty() {
+            res.remove(b"Pattern");
+        } else {
+            res.set(b"Pattern".to_vec(), Object::Dict(patterns));
+        }
+    }
+    let mut shadings = res_dict(doc, res, b"Shading");
+    let doomed_shadings: Vec<Vec<u8>> =
+        shadings.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
+    for name in doomed_shadings {
+        match content_uses_shading(doc, content, &xo, &name, 0, &mut HashSet::new()) {
+            Some(true) => {}
+            Some(false) => {
+                shadings.remove(&name);
+                pruned = true;
+            }
+            None => return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared shading resources".into() }),
+        }
+    }
+    if !shadings.is_empty() || res.get(b"Shading").is_some() {
+        if shadings.is_empty() {
+            res.remove(b"Shading");
+        } else {
+            res.set(b"Shading".to_vec(), Object::Dict(shadings));
+        }
+    }
+    Ok(pruned)
 }
 
 /// The clip that hides everything inside each region: one even-odd clip per region (a big
@@ -854,6 +1063,14 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                         ops.push(op);
                         continue;
                     }
+                    let fill_pattern_text = matches!(gs.render_mode, 0 | 2 | 4 | 6) && gs.fill_pattern;
+                    let stroke_pattern_text = matches!(gs.render_mode, 1 | 2 | 5 | 6) && gs.stroke_pattern;
+                    if fill_pattern_text && let Some(name) = gs.fill_pattern_name.clone() {
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                    }
+                    if stroke_pattern_text && let Some(name) = gs.stroke_pattern_name.clone() {
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                    }
                     if scope.mode == Mode::Verify {
                         out.residue += removed;
                         ops.push(op);
@@ -889,7 +1106,7 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                     // A shading under a mark keeps its samples if only clipped; drop the paint
                     // and unlink the shading so a reader that ignores clips cannot recover them.
                     // Direct (non-indirect) /Shading dictionaries are removed by name the same way.
-                    let hits = scope.everywhere() || (!scope.rects.is_empty() && scope.hits([-1e6, -1e6, 1e6, 1e6]));
+                    let hits = scope.cover_all || (!scope.rects.is_empty() && scope.hits([-1e6, -1e6, 1e6, 1e6]));
                     if hits {
                         if scope.mode == Mode::Verify {
                             out.residue += 1;
@@ -1238,7 +1455,11 @@ fn xobject(
             if !inner.patterns.is_empty() || !inner.replaced_patterns.is_empty() {
                 let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
                 // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
-                install_patterns(&mut pat, &inner.patterns, &inner.replaced_patterns);
+                let pattern_content: &[Vec<u8>] = new_data.as_slice();
+                if let Err(error) = install_patterns(doc, &mut pat, &inner.patterns, &inner.replaced_patterns, &cleaned_res, pattern_content) {
+                    out.error = Some(error);
+                    return None;
+                }
                 if pat.is_empty() {
                     cleaned_res.remove(b"Pattern");
                 } else {
@@ -1290,16 +1511,37 @@ fn xobject(
     }
 }
 
-/// Install cleaned pattern replacements and drop doomed names (even when `scn` still mentions them).
-pub(crate) fn install_patterns(pat: &mut Dict, patterns: &[(Vec<u8>, ObjRef)], replaced: &[Vec<u8>]) {
+/// Install cleaned pattern replacements that surviving content still paints with, and drop
+/// doomed names even if `scn`/`SCN` still lingers in content that no longer paints anything.
+pub(crate) fn install_patterns(
+    doc: &Document,
+    pat: &mut Dict,
+    patterns: &[(Vec<u8>, ObjRef)],
+    replaced: &[Vec<u8>],
+    resources: &Dict,
+    content: &[Vec<u8>],
+) -> Result<(), CosError> {
+    let xo = res_dict(doc, resources, b"XObject");
     for n in replaced {
-        if !patterns.iter().any(|(name, _)| name == n) {
+        let replacement = patterns.iter().find(|(name, _)| name == n).map(|(_, r)| *r);
+        let used = content_uses_pattern(doc, content, &xo, n, 0, &mut HashSet::new());
+        let Some(replacement) = replacement else {
             pat.remove(n);
+            continue;
+        };
+        match used {
+            Some(true) => {
+                pat.set(n.clone(), Object::Ref(replacement));
+            }
+            Some(false) => {
+                pat.remove(n);
+            }
+            None => {
+                return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared pattern resources".into() });
+            }
         }
     }
-    for (n, r) in patterns {
-        pat.set(n.clone(), Object::Ref(*r));
-    }
+    Ok(())
 }
 
 /// Drop shading names removed under a mark.
@@ -1470,7 +1712,11 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
     }
     if !inner.patterns.is_empty() || !inner.replaced_patterns.is_empty() {
         let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
-        install_patterns(&mut pat, &inner.patterns, &inner.replaced_patterns);
+        if let Err(error) = install_patterns(doc, &mut pat, &inner.patterns, &inner.replaced_patterns, &cleaned_res, std::slice::from_ref(&new_data))
+        {
+            out.error = Some(error);
+            return;
+        }
         if pat.is_empty() {
             cleaned_res.remove(b"Pattern");
         } else {

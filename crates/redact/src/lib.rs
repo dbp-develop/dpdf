@@ -425,7 +425,7 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
             if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
                 let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
                 // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
-                interp::install_patterns(&mut pat, &out.patterns, &out.replaced_patterns);
+                interp::install_patterns(doc, &mut pat, &out.patterns, &out.replaced_patterns, &res, &page_content)?;
                 if pat.is_empty() {
                     res.remove(b"Pattern");
                 } else {

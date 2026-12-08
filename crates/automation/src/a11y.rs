@@ -232,7 +232,7 @@ impl Automation {
 
     pub(crate) fn accessibility_autotag_preview(&self, a: &Args) -> Result<Value> {
         let page = self.page(a)?;
-        let preview = self.doc(a)?.autotag_preview(page).map_err(failed)?;
+        let preview = self.doc_for_accessibility(a)?.autotag_preview(page).map_err(failed)?;
         let candidates: Vec<Value> = preview
             .candidates
             .into_iter()
@@ -435,7 +435,7 @@ impl Automation {
     }
 
     pub(crate) fn accessibility_figures(&self, a: &Args) -> Result<Value> {
-        let doc = self.doc(a)?;
+        let doc = self.doc_for_accessibility(a)?;
         let list: Vec<Value> = doc
             .figures()
             .iter()
@@ -456,12 +456,12 @@ impl Automation {
     pub(crate) fn accessibility_set_alt(&mut self, a: &Args) -> Result<Value> {
         let figure = u32::try_from(a.int("figure")?)
             .map_err(|_| ToolError::InvalidArgs("figure must be a figure number from accessibility_figures".into()))?;
+        let id = self.doc_for_accessibility(a)?.id;
         let edit = if a.opt_bool("decorative")?.unwrap_or(false) {
             pdfcraft_engine::Edit::MarkDecorative { figure }
         } else {
             pdfcraft_engine::Edit::SetAltText { figure, alt: a.opt_str("alt")?.map(str::to_owned) }
         };
-        let id = self.doc(a)?.id;
         self.session.apply(id, edit).map_err(failed)?;
         self.accessibility_figures(a)
     }

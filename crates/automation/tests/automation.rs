@@ -1939,11 +1939,13 @@ fn protecting_through_tools() {
         ("text_extract", json!({ "doc": re })),
         ("text_word_count", json!({ "doc": re })),
         ("text_paragraphs", json!({ "doc": re, "page": 1 })),
+        ("text_lines", json!({ "doc": re, "page": 1 })),
         ("doc_export_text", json!({ "doc": re, "path": "out.txt" })),
         ("doc_export_images", json!({ "doc": re, "folder": "pages" })),
         ("doc_export_all_images", json!({ "doc": re, "folder": "images" })),
         ("doc_export_office", json!({ "doc": re, "path": "out.docx" })),
         ("page_render", json!({ "doc": re, "page": 1, "dpi": 72 })),
+        ("render_preview", json!({ "doc": re, "page": 1, "max_side": 64 })),
     ] {
         match b.call(tool, &args) {
             Err(ToolError::Failed(m)) => assert!(m.contains("don't allow copying"), "{tool}: {m}"),
@@ -2026,6 +2028,60 @@ fn accessibility_tag_content_honours_bit_10() {
     match d.call("accessibility_tag_content", &json!({ "doc": off, "object": object, "generation": generation })) {
         Err(ToolError::Failed(m)) => assert!(m.contains("don't allow extracting text for accessibility"), "{m}"),
         other => panic!("tag content is refused when bits 5 and 10 are clear: {other:?}"),
+    }
+}
+
+#[test]
+fn accessibility_preview_figures_and_alt_honour_bit_10() {
+    let dir = workdir("a11y-preview-bit10");
+    std::fs::write(
+        dir.join("figures.pdf"),
+        b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /StructParents 0 >> endobj
+4 0 obj << /Length 92 >> stream
+/Figure << /MCID 0 >> BDC 10 150 40 20 re f EMC
+BT /F1 12 Tf 10 100 Td (Page one) Tj ET
+endstream endobj
+5 0 obj << /Type /StructTreeRoot /K 6 0 R /ParentTree 8 0 R /RoleMap << /Figure /Figure >> >> endobj
+6 0 obj << /S /Document /P 5 0 R /K [7 0 R] >> endobj
+7 0 obj << /S /Figure /P 6 0 R /Pg 3 0 R /Alt (SECRETALT) /K 0 >> endobj
+8 0 obj << /Nums [0 [7 0 R]] >> endobj
+9 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj
+xref
+0 10
+0000000000 65535 f 
+0000000010 00000 n 
+0000000090 00000 n 
+0000000147 00000 n 
+0000000240 00000 n 
+0000000383 00000 n 
+0000000488 00000 n 
+0000000548 00000 n 
+0000000619 00000 n 
+0000000659 00000 n 
+trailer << /Size 10 /Root 1 0 R >>
+startxref
+740
+%%EOF",
+    )
+    .unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "figures.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "doc_protect", json!({ "doc": doc, "permissions_password": "boss", "copy": false, "accessibility": false, "changes": "none" }));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "locked.pdf" }));
+    let mut b = auto(&dir);
+    let locked = ok(&mut b, "doc_open", json!({ "path": "locked.pdf" }))["doc"].as_u64().unwrap();
+    for (tool, args) in [
+        ("accessibility_autotag_preview", json!({ "doc": locked, "page": 1 })),
+        ("accessibility_figures", json!({ "doc": locked })),
+        ("accessibility_set_alt", json!({ "doc": locked, "figure": 7, "alt": "x" })),
+    ] {
+        match b.call(tool, &args) {
+            Err(ToolError::Failed(m)) => assert!(m.contains("don't allow extracting text for accessibility"), "{tool}: {m}"),
+            other => panic!("{tool} is refused: {other:?}"),
+        }
     }
 }
 
