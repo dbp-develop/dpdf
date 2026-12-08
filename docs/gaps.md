@@ -1,6 +1,7 @@
 # Where PdfCraft falls short of Acrobat Pro
 
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 11: `a11y.keyboard-only` partial — F6 regions, Tags via Enter, Alt+↑/↓ sibling reorder; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 9: Preflight profiles, PDF/X-4 and PDF/UA-1 structural verify; PDF/A-2b/3b unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 10: PKCS #11 module path, timestamp-server preferences, opt-in online OCSP/CRL and automation tools; FieldMDP / OS trust / Sign-dialog wiring remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 7: accented Latin OCR via PP-OCRv5 Latin; CJK/scripts and Unicode layer remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -42,7 +43,7 @@ update the numbers.
 | 6 | Open-issue backlog of wrong results in shipped features | stability | 45–80 | this file |
 | 7 | OCR past English still missing scripts and a Unicode layer | feature | 25–50 | [file-format-parity.md](file-format-parity.md) |
 | 8 | Office export weak, Office import partial | file format | 35–70 | [file-format-parity.md](file-format-parity.md) |
-| 9 | No Preflight; PDF/A partial; PDF/X and PDF/UA absent | standards | 65–115 | [pdf-spec-parity.md](pdf-spec-parity.md) |
+| 9 | Preflight thin; PDF/A partial; PDF/X and PDF/UA structural only | standards | 55–100 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 10 | Signatures: PKCS #11 / timestamp / online LTV still incomplete | feature, hardware | 25–45 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 11 | Accessibility: text-only auto-tag; keyboard-only partial | feature | 40–70 | [target-app-parity.md](target-app-parity.md) |
 | 12 | No measured fidelity harness against Acrobat | quality | (in 2) | [target-app-parity.md](target-app-parity.md) |
@@ -191,16 +192,17 @@ update the numbers.
 - **Gate:** lossy or missing sub-cases of the convert-and-share workflow (partial, not blocking).
 - **Estimate:** 35–70 h remaining. **Doc:** [file-format-parity.md](file-format-parity.md).
 
-### 9. No Preflight; PDF/A partial; PDF/X and PDF/UA absent
+### 9. Preflight thin; PDF/A partial; PDF/X and PDF/UA structural only
 
-- **Missing:** Preflight (profiles, single checks and fixups, results tree, reports, droplets);
-  PDF/A-1, PDF/A-4 and conformance levels a/u; PDF/X verify and convert; PDF/UA-1/2 verify; PDF/E,
+- **Missing:** Preflight fixups, results tree, reports, droplets, custom profiles; PDF/A-1, PDF/A-4
+  and conformance levels a/u; PDF/X convert and X-1a/3; PDF/UA-2 and full UA rule depth; PDF/E,
   PDF/VT; output-intent choice; transparency flattening.
-- **Evidence:** 12 Preflight features and 9 standards features planned; `optimize.pdfa-validate`,
-  `optimize.pdfa-convert` partial (2b/3b structural rules; CMYK documents get no output intent).
-  Acrobat ships hundreds of built-in Preflight profiles.
-- **Impact:** blocks print shops, archives and accessibility compliance work.
-- **Estimate:** 65–115 h. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
+- **Evidence:** `optimize.preflight` / `optimize.preflight-profiles` partial (five built-in
+  profiles via `preflight_run`); `optimize.pdfx-validate` and `optimize.pdfua-validate` partial
+  (PDF/X-4 and PDF/UA-1 structural); `optimize.pdfa-validate` / `optimize.pdfa-convert` still
+  partial (2b/3b; CMYK documents get no output intent). Acrobat ships hundreds of profiles.
+- **Impact:** blocks print shops, archives and accessibility compliance work beyond structural checks.
+- **Estimate:** 55–100 h remaining. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
 
 ### 10. Signatures: PKCS #11 / timestamp / online LTV still incomplete
 

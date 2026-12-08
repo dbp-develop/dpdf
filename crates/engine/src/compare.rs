@@ -25,6 +25,24 @@ impl crate::Document {
         self.editor.as_ref().map(|e| pdfcraft_preflight::verify(&e.cos, level)).unwrap_or_default()
     }
 
+    /// Standards ▸ Verify PDF/X: structural rules for `level` (currently PDF/X-4).
+    pub fn pdfx_verify(&self, level: pdfcraft_preflight::PdfxLevel) -> Vec<pdfcraft_preflight::Issue> {
+        self.editor.as_ref().map(|e| pdfcraft_preflight::verify_pdfx(&e.cos, level)).unwrap_or_default()
+    }
+
+    /// Standards ▸ Verify PDF/UA: structural tagging rules for `level` (currently PDF/UA-1).
+    pub fn pdfua_verify(&self, level: pdfcraft_preflight::PdfuaLevel) -> Vec<pdfcraft_preflight::Issue> {
+        self.editor.as_ref().map(|e| pdfcraft_preflight::verify_pdfua(&e.cos, level)).unwrap_or_default()
+    }
+
+    /// Print production ▸ Preflight: run a built-in profile by id.
+    pub fn preflight_run(&self, profile: &str) -> Result<pdfcraft_preflight::ProfileReport, String> {
+        match &self.editor {
+            Some(e) => pdfcraft_preflight::run(&e.cos, profile),
+            None => Err("the document has no object graph to check".into()),
+        }
+    }
+
     /// The standards the document declares (Standards panel).
     pub fn standards(&self) -> pdfcraft_preflight::Declared {
         self.editor.as_ref().map(|e| pdfcraft_preflight::declared(&e.cos)).unwrap_or_default()

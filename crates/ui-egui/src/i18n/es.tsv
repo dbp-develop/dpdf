@@ -2282,6 +2282,17 @@ action wizard	Start	Iniciar
 	A {} annotation has additional actions	Una anotación {} tiene acciones adicionales
 	The font {} isn't embedded	La fuente {} no está incrustada
 	A font isn't embedded	Hay una fuente que no está incrustada
+# What the PDF/X verifier reports (preflight::PDFX_WORDINGS).
+	The document does not identify itself as {}	El documento no se identifica como {}
+	The document has no PDF/X output intent	El documento no tiene propósito de salida PDF/X
+	A PDF/X output intent has no destination profile	Un propósito de salida PDF/X no tiene perfil de destino
+	The document does not say whether it is trapped	El documento no indica si está entramado
+# What the PDF/UA verifier reports (preflight::PDFUA_WORDINGS).
+	The document is not marked as tagged	El documento no está marcado como etiquetado
+	The document has no structure tree	El documento no tiene árbol de estructura
+	The structure tree has no root kids	El árbol de estructura no tiene hijos en la raíz
+	The document has no language	El documento no tiene idioma
+	The viewer preferences don't display the document title	Las preferencias del visor no muestran el título del documento
 # What a signature's details say (sign::pdf::WORDINGS).
 	The signature has no valid byte range.	La firma no tiene un intervalo de bytes válido.
 	The signature's byte range does not match the file.	El intervalo de bytes de la firma no se corresponde con el archivo.

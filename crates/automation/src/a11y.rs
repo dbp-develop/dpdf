@@ -737,20 +737,82 @@ impl Automation {
         pdfcraft_engine::pdfa::Level::from_id(l).ok_or_else(|| ToolError::InvalidArgs(format!("unknown PDF/A level {l:?} (2b or 3b)")))
     }
 
+    fn pdfx_level(&self, a: &Args) -> Result<pdfcraft_engine::pdfa::PdfxLevel> {
+        let l = a.opt_str("level")?.unwrap_or("4");
+        pdfcraft_engine::pdfa::PdfxLevel::from_id(l).ok_or_else(|| ToolError::InvalidArgs(format!("unknown PDF/X level {l:?} (4)")))
+    }
+
+    fn pdfua_level(&self, a: &Args) -> Result<pdfcraft_engine::pdfa::PdfuaLevel> {
+        let l = a.opt_str("level")?.unwrap_or("1");
+        pdfcraft_engine::pdfa::PdfuaLevel::from_id(l).ok_or_else(|| ToolError::InvalidArgs(format!("unknown PDF/UA level {l:?} (1)")))
+    }
+
+    fn issue_json(i: &pdfcraft_engine::pdfa::Issue) -> Value {
+        json!({ "clause": i.clause, "message": i.message, "page": i.page.map(|p| p + 1), "fixable": i.fixable })
+    }
+
+    fn declared_json(d: &pdfcraft_engine::pdfa::Declared) -> Value {
+        json!({
+            "pdfa": d.pdfa.as_ref().map(|(p, c)| format!("PDF/A-{p}{}", c.to_lowercase())),
+            "pdfx": d.pdfx,
+            "pdfua": d.pdfua,
+            "output_intents": d.output_intents,
+        })
+    }
+
     pub(crate) fn pdfa_verify(&self, a: &Args) -> Result<Value> {
         let level = self.pdfa_level(a)?;
         let doc = self.doc(a)?;
-        let issues: Vec<Value> = doc
-            .pdfa_verify(level)
-            .iter()
-            .map(|i| json!({ "clause": i.clause, "message": i.message, "page": i.page.map(|p| p + 1), "fixable": i.fixable }))
-            .collect();
-        let d = doc.standards();
+        let issues: Vec<Value> = doc.pdfa_verify(level).iter().map(Self::issue_json).collect();
         Ok(json!({
             "level": level.label(),
             "compliant": issues.is_empty(),
             "issues": issues,
-            "declared": { "pdfa": d.pdfa.map(|(p, c)| format!("PDF/A-{p}{}", c.to_lowercase())), "pdfua": d.pdfua, "output_intents": d.output_intents },
+            "declared": Self::declared_json(&doc.standards()),
+        }))
+    }
+
+    pub(crate) fn pdfx_verify(&self, a: &Args) -> Result<Value> {
+        let level = self.pdfx_level(a)?;
+        let doc = self.doc(a)?;
+        let issues: Vec<Value> = doc.pdfx_verify(level).iter().map(Self::issue_json).collect();
+        Ok(json!({
+            "level": level.label(),
+            "compliant": issues.is_empty(),
+            "issues": issues,
+            "declared": Self::declared_json(&doc.standards()),
+        }))
+    }
+
+    pub(crate) fn pdfua_verify(&self, a: &Args) -> Result<Value> {
+        let level = self.pdfua_level(a)?;
+        let doc = self.doc(a)?;
+        let issues: Vec<Value> = doc.pdfua_verify(level).iter().map(Self::issue_json).collect();
+        Ok(json!({
+            "level": level.label(),
+            "compliant": issues.is_empty(),
+            "issues": issues,
+            "declared": Self::declared_json(&doc.standards()),
+        }))
+    }
+
+    pub(crate) fn preflight_profiles(&self) -> Result<Value> {
+        let profiles: Vec<Value> =
+            pdfcraft_engine::pdfa::profiles().iter().map(|p| json!({ "id": p.id, "title": p.title, "summary": p.summary })).collect();
+        Ok(json!({ "profiles": profiles }))
+    }
+
+    pub(crate) fn preflight_run(&self, a: &Args) -> Result<Value> {
+        let profile = a.str("profile")?;
+        let report = self.doc(a)?.preflight_run(profile).map_err(ToolError::InvalidArgs)?;
+        let issues: Vec<Value> = report.issues.iter().map(Self::issue_json).collect();
+        Ok(json!({
+            "profile": report.profile.id,
+            "title": report.profile.title,
+            "summary": report.profile.summary,
+            "passed": report.passed,
+            "issues": issues,
+            "declared": Self::declared_json(&self.doc(a)?.standards()),
         }))
     }
 

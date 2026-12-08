@@ -574,6 +574,9 @@ impl PdfCraftApp {
                 self.pdfa.issues = None;
                 self.dialog = Some(Dialog::PdfA);
             }
+            "standards.pdfx" => self.open_preflight("pdfx-4"),
+            "standards.pdfua" => self.open_preflight("pdfua-1"),
+            "preflight.run" => self.open_preflight("pdfa-2b"),
             "actions.wizard" | "actions.distribution" | "actions.optimize_scans" => {
                 self.wizard.editing = None;
                 match id {

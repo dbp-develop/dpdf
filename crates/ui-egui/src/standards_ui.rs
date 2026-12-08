@@ -1,8 +1,7 @@
-//! Standards ▸ PDF/A: what the document declares, verifying it against PDF/A-2b or 3b, and
-//! fixing what can be fixed (Save as PDF/A).
+//! Standards ▸ PDF/A, Preflight profiles, PDF/X and PDF/UA verification.
 
 use egui::{Align, Layout};
-use pdfcraft_engine::pdfa::{Issue, Level};
+use pdfcraft_engine::pdfa::{Issue, Level, Profile, ProfileReport, profiles};
 
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
@@ -18,6 +17,19 @@ pub struct PdfaState {
 impl Default for PdfaState {
     fn default() -> Self {
         PdfaState { level: Level::A2b, issues: None, fixed: Vec::new() }
+    }
+}
+
+/// Preflight dialog: which built-in profile is selected and the last run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreflightState {
+    pub profile_id: String,
+    pub report: Option<ProfileReport>,
+}
+
+impl Default for PreflightState {
+    fn default() -> Self {
+        PreflightState { profile_id: "pdfa-2b".into(), report: None }
     }
 }
 
@@ -43,6 +55,21 @@ impl PdfCraftApp {
             });
         }
     }
+
+    /// Open Preflight on a built-in profile id (`pdfa-2b`, `pdfx-4`, …).
+    pub fn open_preflight(&mut self, profile_id: &str) {
+        if profiles().iter().any(|p| p.id == profile_id) {
+            self.preflight.profile_id = profile_id.to_owned();
+        }
+        self.preflight.report = None;
+        self.dialog = Some(crate::Dialog::Preflight);
+    }
+
+    pub fn preflight_run_selected(&mut self) {
+        let Some((_, id)) = self.active_ids() else { return };
+        let profile = self.preflight.profile_id.clone();
+        self.preflight.report = self.session.get(id).and_then(|d| d.preflight_run(&profile).ok());
+    }
 }
 
 /// Returns `true` to close.
@@ -51,6 +78,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
     ui.add_space(6.0);
     let declared = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.standards()).unwrap_or_default();
     let mut standards: Vec<String> = declared.pdfa.iter().map(|(p, c)| format!("PDF/A-{p}{}", c.to_lowercase())).collect();
+    standards.extend(declared.pdfx.clone());
     standards.extend(declared.pdfua.map(|p| format!("PDF/UA-{p}")));
     let shown = if standards.is_empty() { tl!("none").to_string() } else { standards.join(", ") };
     ui.label(crate::i18n::fmt(tl!("Declared conformance: {shown}"), &[("shown", &shown)]));
@@ -117,6 +145,78 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
         Some(true) => app.pdfa_convert(),
         Some(false) => app.pdfa_verify(),
         None => {}
+    }
+    close
+}
+
+fn selected_profile(app: &PdfCraftApp) -> Profile {
+    // Falls back to PDF/A-2b when the stored id is unknown (older settings).
+    const FALLBACK: Profile = Profile { id: "pdfa-2b", title: "PDF/A-2b", summary: "ISO 19005-2 level B structural rules (archive)." };
+    profiles().iter().copied().find(|p| p.id == app.preflight.profile_id).unwrap_or(FALLBACK)
+}
+
+/// Preflight: choose a built-in profile and run it (verification only).
+pub(crate) fn preflight_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
+    ui.label(egui::RichText::new(tl!("Preflight")).font(theme::semibold(18.0)));
+    ui.add_space(6.0);
+    let declared = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.standards()).unwrap_or_default();
+    let mut standards: Vec<String> = declared.pdfa.iter().map(|(p, c)| format!("PDF/A-{p}{}", c.to_lowercase())).collect();
+    standards.extend(declared.pdfx.clone());
+    standards.extend(declared.pdfua.map(|p| format!("PDF/UA-{p}")));
+    let shown = if standards.is_empty() { tl!("none").to_string() } else { standards.join(", ") };
+    ui.label(crate::i18n::fmt(tl!("Declared conformance: {shown}"), &[("shown", &shown)]));
+    ui.add_space(6.0);
+    let before = app.preflight.profile_id.clone();
+    let current = selected_profile(app);
+    ui.horizontal(|ui| {
+        ui.label(tl!("Conformance level:"));
+        egui::ComboBox::from_id_salt("preflight-profile").selected_text(current.title).show_ui(ui, |ui| {
+            for p in profiles() {
+                ui.selectable_value(&mut app.preflight.profile_id, p.id.to_owned(), p.title);
+            }
+        });
+    });
+    ui.label(egui::RichText::new(selected_profile(app).summary).color(t.text_muted));
+    if app.preflight.profile_id != before {
+        app.preflight.report = None;
+    }
+    ui.add_space(6.0);
+    egui::Frame::new().fill(t.hover).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            ui.set_min_height(120.0);
+            match &app.preflight.report {
+                None => {
+                    ui.label(egui::RichText::new(tl!("Verify to see what the document needs.")).color(t.text_muted));
+                }
+                Some(r) if r.passed => {
+                    ui.label(crate::i18n::fmt(tl!("No problems found: the document conforms to {level}."), &[("level", r.profile.title)]));
+                }
+                Some(r) => {
+                    for i in &r.issues {
+                        let page = i.page.map(|p| crate::i18n::fmt(tl!(" (page {p})"), &[("p", &(p + 1).to_string())])).unwrap_or_default();
+                        ui.label(format!("{}{page}", i.said(&crate::i18n::words)));
+                        ui.label(egui::RichText::new(format!("{} {}", r.profile.title, i.clause)).small().color(t.text_muted));
+                    }
+                }
+            }
+        });
+    });
+    ui.add_space(10.0);
+    let mut close = false;
+    let mut run = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::pill_button(ui, tl!("Verify"), true).clicked() {
+                run = true;
+            }
+            if widgets::pill_button(ui, tl!("Close"), false).clicked() {
+                close = true;
+            }
+        });
+    });
+    if run {
+        app.preflight_run_selected();
     }
     close
 }

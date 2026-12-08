@@ -1,4 +1,4 @@
-//! pdfcraft-preflight — Standards: PDF/A (L4).
+//! pdfcraft-preflight — Standards and Preflight profiles (L4).
 //!
 //! [`verify`] checks a document against the parts of ISO 19005-2/-3 (PDF/A-2b, PDF/A-3b) that can
 //! be decided from the object graph:
@@ -18,11 +18,21 @@
 //! [`convert`] fixes what can be fixed without changing how pages look (XMP, the sRGB output
 //! intent, forbidden actions, annotation flags, Interpolate, NeedAppearances, encryption) and
 //! returns what remains. Fonts that aren't embedded can't be fixed here.
+//!
+//! [`verify_pdfx`] and [`verify_pdfua`] cover structural PDF/X-4 and PDF/UA-1 rules. Built-in
+//! Preflight profiles ([`profiles`], [`run`]) bundle those checks under stable ids.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod icc;
+mod pdfua;
+mod pdfx;
+mod profile;
 mod xmp;
+
+pub use pdfua::{PDFUA_WORDINGS, PdfuaLevel, verify_pdfua};
+pub use pdfx::{PDFX_WORDINGS, PdfxLevel, verify_pdfx};
+pub use profile::{PROFILES, Profile, ProfileReport, profile, profiles, run};
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
 
@@ -148,20 +158,22 @@ pub struct Declared {
     /// `pdfaid:part` and `pdfaid:conformance`, e.g. (2, "B").
     pub pdfa: Option<(u8, String)>,
     pub pdfua: Option<u8>,
+    /// `GTS_PDFXVersion` from the info dictionary or XMP, e.g. "PDF/X-4".
+    pub pdfx: Option<String>,
     /// Output intents' condition identifiers.
     pub output_intents: Vec<String>,
 }
 
-const FORBIDDEN_ACTIONS: &[&[u8]] =
+pub(crate) const FORBIDDEN_ACTIONS: &[&[u8]] =
     &[b"JavaScript", b"Launch", b"Sound", b"Movie", b"ResetForm", b"ImportData", b"Hide", b"SetOCGState", b"Rendition", b"Trans", b"GoTo3DView"];
-const FORBIDDEN_ANNOTS: &[&[u8]] = &[b"Sound", b"Movie", b"Screen", b"3D", b"RichMedia"];
+pub(crate) const FORBIDDEN_ANNOTS: &[&[u8]] = &[b"Sound", b"Movie", b"Screen", b"3D", b"RichMedia"];
 
-fn catalog(doc: &Document) -> Dict {
+pub(crate) fn catalog(doc: &Document) -> Dict {
     doc.root().and_then(|r| doc.get(r).as_dict().cloned()).unwrap_or_default()
 }
 
 /// The XMP metadata stream of the catalog, as text.
-fn metadata(doc: &Document) -> Option<String> {
+pub(crate) fn metadata(doc: &Document) -> Option<String> {
     let cat = catalog(doc);
     let m = doc.resolve(cat.get(b"Metadata")?);
     match &*m {
@@ -179,6 +191,7 @@ pub fn declared(doc: &Document) -> Declared {
         d.pdfa = part.map(|p| (p, conf.to_uppercase()));
         d.pdfua = xmp::identifier(&x, xmp::PDFUA_ID, "part").and_then(|p| p.parse().ok());
     }
+    d.pdfx = pdfx::pdfx_version(doc);
     let cat = catalog(doc);
     if let Some(list) = cat.get(b"OutputIntents").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned()) {
         for oi in list {
@@ -192,7 +205,7 @@ pub fn declared(doc: &Document) -> Declared {
 }
 
 /// Every indirect object, with its reference.
-fn objects(doc: &Document) -> Vec<(ObjRef, std::sync::Arc<Object>)> {
+pub(crate) fn objects(doc: &Document) -> Vec<(ObjRef, std::sync::Arc<Object>)> {
     doc.object_numbers()
         .into_iter()
         .map(|n| {
@@ -202,7 +215,7 @@ fn objects(doc: &Document) -> Vec<(ObjRef, std::sync::Arc<Object>)> {
         .collect()
 }
 
-fn dict_of(o: &Object) -> Option<&Dict> {
+pub(crate) fn dict_of(o: &Object) -> Option<&Dict> {
     match o {
         Object::Dict(d) => Some(d),
         Object::Stream(s) => Some(&s.dict),
@@ -535,7 +548,7 @@ pub fn verify(doc: &Document, level: Level) -> Vec<Issue> {
         }
         // Fonts.
         if ty == Some(b"Font") || d.get(b"BaseFont").is_some() && sub.is_some() {
-            check_font(doc, d, &mut issue);
+            check_font(doc, d, "6.2.11.4", &mut issue);
         }
         // Streams.
         if let Object::Stream(s) = &**o {
@@ -583,7 +596,12 @@ pub fn verify(doc: &Document, level: Level) -> Vec<Issue> {
     out
 }
 
-fn check_font(doc: &Document, d: &Dict, issue: &mut impl FnMut(&'static str, &'static str, Option<String>, Option<usize>, bool)) {
+pub(crate) fn check_font(
+    doc: &Document,
+    d: &Dict,
+    clause: &'static str,
+    issue: &mut impl FnMut(&'static str, &'static str, Option<String>, Option<usize>, bool),
+) {
     let sub = d.name(b"Subtype");
     if sub == Some(b"Type3") {
         return;
@@ -606,13 +624,13 @@ fn check_font(doc: &Document, d: &Dict, issue: &mut impl FnMut(&'static str, &'s
         // A font the document doesn't name gets a sentence of its own, rather than the word for
         // "a font" put where a name goes, which read badly even in English.
         match name {
-            Some(n) => issue("6.2.11.4", "The font {} isn't embedded", Some(n), None, false),
-            None => issue("6.2.11.4", "A font isn't embedded", None, None, false),
+            Some(n) => issue(clause, "The font {} isn't embedded", Some(n), None, false),
+            None => issue(clause, "A font isn't embedded", None, None, false),
         }
     }
 }
 
-fn info(doc: &Document, key: &str) -> Option<String> {
+pub(crate) fn info(doc: &Document, key: &str) -> Option<String> {
     let i = doc.trailer().get(b"Info").map(|i| doc.resolve(i))?;
     i.as_dict()?.get(key.as_bytes()).and_then(|v| doc.resolve(v).as_string().map(|s| s.to_text()))
 }
@@ -626,7 +644,7 @@ pub struct Report {
 }
 
 /// Whether a dictionary with an `/S` entry is an action (not a structure element or the like).
-fn is_action(d: &Dict) -> bool {
+pub(crate) fn is_action(d: &Dict) -> bool {
     match d.name(b"Type") {
         Some(t) => t == b"Action",
         None => !(d.get(b"P").is_some() && d.get(b"K").is_some()),

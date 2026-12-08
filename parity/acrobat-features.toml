@@ -7629,11 +7629,11 @@ title = "Preflight analysis"
 area = "K"
 tier = "P1"
 milestone = "M11"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["preflight.run"]
+tools = ["preflight_run", "preflight_profiles"]
+evidence = ["crates/preflight/src/tests.rs::preflight_profiles_run_and_list", "crates/automation/tests/automation.rs::preflight_and_pdfx_pdfua_through_tools"]
+notes = "Built-in profiles run structural checks and show a flat issue list in the Preflight dialog and via tools. Not yet: results tree with object details, snap view, PDF/XML/text reports, droplets, audit trail, or custom profiles."
 
 [[feature]]
 id = "optimize.preflight-fix"
@@ -7645,7 +7645,7 @@ status = "planned"
 commands = []
 tools = []
 evidence = []
-notes = ""
+notes = "Profiles are verification-only; PDF/A fixups stay on pdfa_convert. No profile-driven fixup pass yet."
 
 [[feature]]
 id = "optimize.preflight-profiles"
@@ -7653,11 +7653,11 @@ title = "Built-in preflight profiles"
 area = "K"
 tier = "P1"
 milestone = "M11"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["preflight.run"]
+tools = ["preflight_profiles", "preflight_run"]
+evidence = ["crates/preflight/src/tests.rs::preflight_profiles_run_and_list", "crates/automation/tests/automation.rs::preflight_and_pdfx_pdfua_through_tools"]
+notes = "Five built-ins: pdfa-2b, pdfa-3b, pdfx-4, pdfua-1, online-publishing. Not yet: Acrobat's hundreds of profiles, custom profiles, import/export/lock."
 
 [[feature]]
 id = "optimize.preflight-single-checks"
@@ -7809,11 +7809,11 @@ title = "Verify PDF/X compliance"
 area = "K"
 tier = "P1"
 milestone = "M11"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["standards.pdfx", "preflight.run"]
+tools = ["pdfx_verify", "preflight_run"]
+evidence = ["crates/preflight/src/tests.rs::pdfx4_reports_missing_identification_and_intent", "crates/preflight/src/tests.rs::pdfx4_accepts_a_structurally_complete_file", "crates/automation/tests/automation.rs::preflight_and_pdfx_pdfua_through_tools"]
+notes = "PDF/X-4 structural rules: identification, GTS_PDFX output intent with profile, Trapped, encryption, fonts, LZW, external streams, forbidden actions/annotations. Not yet: PDF/X-1a/3, colour conversions, transparency/overprint/TAC, BleedBox annotation placement, convert."
 
 [[feature]]
 id = "optimize.pdfx-convert"
@@ -7825,7 +7825,7 @@ status = "planned"
 commands = []
 tools = []
 evidence = []
-notes = ""
+notes = "Verify only so far; no Save as PDF/X convert path."
 
 [[feature]]
 id = "optimize.output-intents"
@@ -7869,11 +7869,11 @@ title = "Verify PDF/UA-1 and PDF/UA-2"
 area = "K"
 tier = "P1"
 milestone = "M11"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["standards.pdfua", "preflight.run"]
+tools = ["pdfua_verify", "preflight_run"]
+evidence = ["crates/preflight/src/tests.rs::pdfua1_reports_missing_tagging_shape", "crates/preflight/src/tests.rs::pdfua1_accepts_a_structurally_complete_file", "crates/automation/tests/automation.rs::preflight_and_pdfx_pdfua_through_tools"]
+notes = "PDF/UA-1 structural shape: pdfuaid identification, MarkInfo, structure tree with kids, Lang, DisplayDocTitle, encryption. Deeper reading-order/alt-text/table rules stay on the Accessibility Checker. Not yet: PDF/UA-2."
 
 [[feature]]
 id = "optimize.standards-panel"
@@ -7882,10 +7882,10 @@ area = "K"
 tier = "P1"
 milestone = "M11"
 status = "partial"
-commands = ["standards.pdfa"]
-tools = ["pdfa_verify"]
-evidence = ["crates/automation/tests/automation.rs::pdfa_through_tools", "crates/ui-egui/tests/compare.rs::pdfa_dialog_verifies_and_converts"]
-notes = "Declared PDF/A, PDF/UA and output intents shown in the PDF/A dialog and returned by pdfa_verify."
+commands = ["standards.pdfa", "preflight.run"]
+tools = ["pdfa_verify", "pdfx_verify", "pdfua_verify", "preflight_run"]
+evidence = ["crates/automation/tests/automation.rs::pdfa_through_tools", "crates/automation/tests/automation.rs::preflight_and_pdfx_pdfua_through_tools", "crates/ui-egui/tests/compare.rs::pdfa_dialog_verifies_and_converts"]
+notes = "Declared PDF/A, PDF/X, PDF/UA and output intents shown in the PDF/A and Preflight dialogs and returned by the verify tools."
 
 [[feature]]
 id = "optimize.remove-standards-id"

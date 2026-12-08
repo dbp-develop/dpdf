@@ -5554,6 +5554,38 @@ fn pdfa_through_tools() {
 }
 
 #[test]
+fn preflight_and_pdfx_pdfua_through_tools() {
+    let dir = workdir("preflight-profiles");
+    let mut a = auto(&dir);
+    let listed = ok(&mut a, "preflight_profiles", json!({}));
+    let ids: Vec<&str> = listed["profiles"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+    assert!(ids.contains(&"pdfa-2b") && ids.contains(&"pdfx-4") && ids.contains(&"pdfua-1"), "{listed}");
+    let doc = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Check me" }))["doc"].as_u64().unwrap();
+    let r = ok(&mut a, "preflight_run", json!({ "doc": doc, "profile": "online-publishing" }));
+    assert_eq!(r["profile"], "online-publishing");
+    assert_eq!(r["passed"], false, "{r}");
+    assert!(r["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap_or("").contains("font")), "{r}");
+    let x = ok(&mut a, "pdfx_verify", json!({ "doc": doc }));
+    assert_eq!(x["level"], "PDF/X-4");
+    assert_eq!(x["compliant"], false);
+    assert!(x["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap_or("").contains("PDF/X-4")), "{x}");
+    let u = ok(&mut a, "pdfua_verify", json!({ "doc": doc }));
+    assert_eq!(u["level"], "PDF/UA-1");
+    assert_eq!(u["compliant"], false);
+    assert!(
+        u["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["message"].as_str().unwrap_or("").contains("tagged") || i["message"].as_str().unwrap_or("").contains("PDF/UA")),
+        "{u}"
+    );
+    assert!(a.call("preflight_run", &json!({ "doc": doc, "profile": "nope" })).is_err());
+    assert!(a.call("pdfx_verify", &json!({ "doc": doc, "level": "1a" })).is_err());
+    assert!(pdfcraft_automation::tools().iter().any(|t| t.name == "preflight_run" && t.read_only && t.command == Some("preflight.run")));
+}
+
+#[test]
 fn print_readiness_through_tools() {
     let dir = workdir("print-readiness");
     let mut a = auto(&dir);
