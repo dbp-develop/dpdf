@@ -2025,6 +2025,18 @@ fn matching_emc(ops: &[Op], open: usize) -> Option<usize> {
 }
 
 /// Whether any text-showing operator in `(open, close)` is kept (not in `drop`).
+/// Whether a text-showing operator paints glyphs. Matches [`interpret`]: empty strings and
+/// numeric-only `TJ` arrays advance the text matrix but never become editable runs, so they must
+/// not count as "kept" siblings that block structure-tag rewrapping.
+fn show_op_paints(op: &Op) -> bool {
+    let pieces = match op.op.as_slice() {
+        b"TJ" => op.operands.first().and_then(Object::as_array).map(Vec::as_slice).unwrap_or(&[]),
+        b"Tj" | b"'" | b"\"" => op.operands.last().map(std::slice::from_ref).unwrap_or(&[]),
+        _ => return false,
+    };
+    pieces.iter().any(|p| matches!(p, Object::String(s) if !s.bytes.is_empty()))
+}
+
 fn span_keeps_show_ops(ops: &[Op], open: usize, close: usize, drop: &std::collections::HashSet<usize>) -> bool {
     let Some(start) = open.checked_add(1) else {
         return false;
@@ -2034,7 +2046,7 @@ fn span_keeps_show_ops(ops: &[Op], open: usize, close: usize, drop: &std::collec
     }
     ops.get(start..close).unwrap_or_default().iter().enumerate().any(|(offset, op)| {
         let i = start.saturating_add(offset);
-        matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&i)
+        show_op_paints(op) && !drop.contains(&i)
     })
 }
 
@@ -2070,19 +2082,60 @@ pub(crate) fn structure_tag_to_rewrap(
 }
 
 /// Resolve a BDC property list the way the content interpreter does: inline dict, named entry in
-/// `/Properties`, or an indirect dictionary.
+/// `/Properties`, or an indirect dictionary. Values are deep-resolved into a stream-safe dict
+/// (content streams must not contain indirect references).
 fn bdc_properties(doc: &Document, properties: Option<&Dict>, operand: Option<&Object>) -> Option<Dict> {
-    match operand {
+    let raw = match operand {
         Some(Object::Dict(d)) => Some(d.clone()),
         Some(Object::Name(n)) => properties.and_then(|p| p.get(n)).and_then(|o| doc.dict(o)),
         Some(other) => doc.resolve(other).as_dict().cloned(),
         None => None,
+    }?;
+    Some(stream_safe_dict(doc, &raw))
+}
+
+/// Inline a property dictionary for a content-stream BDC operand: follow nested refs, drop
+/// streams, and bound depth/size so hostile graphs cannot hang the rewrite.
+fn stream_safe_dict(doc: &Document, dict: &Dict) -> Dict {
+    let mut seen = Vec::new();
+    match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut seen) {
+        Object::Dict(d) => d,
+        _ => Dict::new(),
+    }
+}
+
+fn stream_safe_object(doc: &Document, o: &Object, depth: u8, seen: &mut Vec<u32>) -> Object {
+    if depth == 0 || seen.len() >= 64 {
+        return Object::Null;
+    }
+    if let Object::Ref(r) = o {
+        if seen.contains(&r.num) {
+            return Object::Null;
+        }
+        seen.push(r.num);
+        let resolved = stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), seen);
+        seen.pop();
+        return resolved;
+    }
+    match o {
+        Object::Dict(d) => {
+            let mut out = Dict::new();
+            for (k, v) in d.iter().take(256) {
+                out.set(k.to_vec(), stream_safe_object(doc, v, depth.saturating_sub(1), seen));
+            }
+            Object::Dict(out)
+        }
+        Object::Array(a) => Object::Array(a.iter().take(256).map(|v| stream_safe_object(doc, v, depth.saturating_sub(1), seen)).collect()),
+        // Streams are not legal inside a content-stream property list.
+        Object::Stream(_) => Object::Null,
+        other => other.clone(),
     }
 }
 
 /// Wrap rewritten paragraph operators in `tag` … `EMC`. Caps ActualText length like the reader.
 /// Named or indirect property lists that carry `/ActualText` are inlined with the new wording so
-/// assistive technology does not keep announcing the old text.
+/// assistive technology does not keep announcing the old text. Nested refs in that list are
+/// resolved first so the content stream stays valid.
 pub(crate) fn wrap_with_structure_tag(doc: &Document, properties: Option<&Dict>, block_ops: &mut Vec<Op>, mut tag: Op, actual_text: Option<&str>) {
     if let Some(text) = actual_text.filter(|t| t.len() <= 4_000_000)
         && let Some(mut props) = bdc_properties(doc, properties, tag.operands.get(1))

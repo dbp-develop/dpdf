@@ -5400,6 +5400,63 @@ fn rewriting_refreshes_named_actual_text_properties() {
     assert!(joined.contains("/ActualText"), "ActualText must be inlined onto the BDC: {joined}");
 }
 
+/// Numeric-only / empty show operators never paint, so they must not block rewrapping when
+/// ActualText already put the BDC/EMC in the drop set (same skip as interpret).
+#[test]
+fn empty_show_ops_do_not_block_structure_tag_rewrap() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 /ActualText (Hello) >> BDC (Hello) Tj [-500] TJ () Tj EMC ET");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited empty"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "rewrap must still run despite empty shows: {joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited empty", "ActualText refreshed: {joined}");
+    assert!(joined.contains("/MCID 0"), "{joined}");
+}
+
+/// Inlining a named property list must deep-resolve nested refs (`/Alt`, …). Leaving `n 0 R`
+/// inside a content-stream BDC operand is invalid PDF.
+#[test]
+fn rewriting_inlines_nested_property_refs_into_the_stream() {
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Alt 7 0 R >>".into(),
+        "(alt description)".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited nested"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited nested", "{joined}");
+    // The BDC property list must carry a direct /Alt string, not an indirect reference.
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("BDC must inline a dict, got {other:?}: {joined}"),
+    };
+    assert!(matches!(props.get(b"Alt"), Some(Object::String(s)) if s.to_text().contains("alt description")), "Alt inlined: {joined}");
+    assert!(!matches!(props.get(b"Alt"), Some(Object::Ref(_))), "no Ref in content-stream dict: {joined}");
+}
+
 /// Missing glyphs spread across several same-face subsets must still take the styled path
 /// (union coverage), not require one sibling that alone has every character.
 #[test]
