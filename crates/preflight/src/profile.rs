@@ -69,6 +69,7 @@ pub fn run(doc: &Document, id: &str) -> Result<ProfileReport, String> {
 /// A light publishing profile: encryption, fonts, LZW and external streams only.
 fn online_publishing(doc: &Document) -> Vec<Issue> {
     // Reuse the PDF/A-2b rules that match the summary, then keep only those patterns.
+    // Profiles are verification-only — clear PDF/A's convert `fixable` flags.
     let keep = [
         "The document is encrypted",
         "The font {} isn't embedded",
@@ -76,5 +77,12 @@ fn online_publishing(doc: &Document) -> Vec<Issue> {
         "A stream uses LZW compression",
         "A stream refers to an external file",
     ];
-    verify(doc, Level::A2b).into_iter().filter(|i| keep.contains(&i.pattern)).collect()
+    verify(doc, Level::A2b)
+        .into_iter()
+        .filter(|i| keep.contains(&i.pattern))
+        .map(|mut i| {
+            i.fixable = false;
+            i
+        })
+        .collect()
 }

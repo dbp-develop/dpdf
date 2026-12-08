@@ -804,7 +804,12 @@ impl Automation {
 
     pub(crate) fn preflight_run(&self, a: &Args) -> Result<Value> {
         let profile = a.str("profile")?;
-        let report = self.doc(a)?.preflight_run(profile).map_err(ToolError::InvalidArgs)?;
+        // Bad profile ids are args; a missing object graph is a runtime failure (same as pdfx/pdfua).
+        if pdfcraft_engine::pdfa::profile(profile).is_none() {
+            let known: Vec<&str> = pdfcraft_engine::pdfa::profiles().iter().map(|p| p.id).collect();
+            return Err(ToolError::InvalidArgs(format!("unknown preflight profile {profile:?} (known: {})", known.join(", "))));
+        }
+        let report = self.doc(a)?.preflight_run(profile).map_err(failed)?;
         let issues: Vec<Value> = report.issues.iter().map(Self::issue_json).collect();
         Ok(json!({
             "profile": report.profile.id,

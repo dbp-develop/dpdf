@@ -1,10 +1,11 @@
 //! PDF/UA-1 structural verification (ISO 14289-1), from the object graph.
 //!
 //! Checks identification, MarkInfo, structure tree, document language, DisplayDocTitle and
-//! encryption. Deeper reading-order, alternate-text and table rules belong to the Accessibility
-//! Checker — this verifier only decides whether the file is shaped as a tagged PDF/UA-1 candidate.
+//! encryption permissions for accessibility extraction (ISO 14289-1 §7.16). Deeper reading-order,
+//! alternate-text and table rules belong to the Accessibility Checker — this verifier only decides
+//! whether the file is shaped as a tagged PDF/UA-1 candidate.
 
-use pdfcraft_cos::Document;
+use pdfcraft_cos::{Document, Object};
 
 use crate::{Issue, catalog, metadata, xmp};
 
@@ -44,7 +45,8 @@ pub const PDFUA_WORDINGS: &[&str] = &[
     "The structure tree has no root kids",
     "The document has no language",
     "The viewer preferences don't display the document title",
-    "The document is encrypted",
+    "Encryption doesn't allow accessibility extraction",
+    "Encryption permissions for accessibility extraction can't be read",
 ];
 
 /// Check `doc` against PDF/UA-1 structural rules.
@@ -104,11 +106,54 @@ pub fn verify_pdfua(doc: &Document, level: PdfuaLevel) -> Vec<Issue> {
         issue("7.1", "The viewer preferences don't display the document title", None, None, false);
     }
 
-    if doc.trailer().get(b"Encrypt").is_some() {
-        issue("7.3", "The document is encrypted", None, None, true);
+    // §7.16 Security: encryption is allowed when `/P` bit 10 permits accessibility extraction.
+    match accessibility_extraction(doc) {
+        AccessibilityExtraction::None | AccessibilityExtraction::Allowed => {}
+        AccessibilityExtraction::Denied => {
+            issue("7.16", "Encryption doesn't allow accessibility extraction", None, None, false);
+        }
+        AccessibilityExtraction::Unreadable => {
+            issue("7.16", "Encryption permissions for accessibility extraction can't be read", None, None, false);
+        }
     }
 
     let mut seen = std::collections::HashSet::new();
     out.retain(|i| seen.insert((i.clause, i.message.clone(), i.page)));
     out
+}
+
+/// ISO 32000-2 Table 22 bit 10: extract text and graphics for accessibility.
+const P_BIT_ACCESSIBILITY: i64 = 1 << 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessibilityExtraction {
+    /// No `/Encrypt` dictionary.
+    None,
+    /// `/P` bit 10 is set.
+    Allowed,
+    /// `/P` bit 10 is clear.
+    Denied,
+    /// `/Encrypt` is present but `/P` isn't a readable integer.
+    Unreadable,
+}
+
+/// Whether trailer encryption permits accessibility extraction (ISO 14289-1 §7.16).
+fn accessibility_extraction(doc: &Document) -> AccessibilityExtraction {
+    let Some(enc_obj) = doc.trailer().get(b"Encrypt") else {
+        return AccessibilityExtraction::None;
+    };
+    let enc = doc.resolve(enc_obj);
+    let Some(d) = enc.as_dict() else {
+        return AccessibilityExtraction::Unreadable;
+    };
+    match d.get(b"P").map(|v| doc.resolve(v)).as_deref().and_then(Object::as_int) {
+        Some(p) => {
+            if p & P_BIT_ACCESSIBILITY != 0 {
+                AccessibilityExtraction::Allowed
+            } else {
+                AccessibilityExtraction::Denied
+            }
+        }
+        None => AccessibilityExtraction::Unreadable,
+    }
 }

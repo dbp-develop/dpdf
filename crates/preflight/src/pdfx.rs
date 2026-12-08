@@ -74,15 +74,16 @@ pub fn verify_pdfx(doc: &Document, level: PdfxLevel) -> Vec<Issue> {
         issue("6.1.4", "The document does not say whether it is trapped", None, None, false);
     }
 
+    // Verification-only: there is no PDF/X convert/fixup path yet, so nothing is fixable.
     if doc.trailer().get(b"Encrypt").is_some() {
-        issue("6.1.3", "The document is encrypted", None, None, true);
+        issue("6.1.3", "The document is encrypted", None, None, false);
     }
 
     let cat = catalog(doc);
     if let Some(names) = cat.get(b"Names").map(|n| doc.resolve(n))
         && names.as_dict().is_some_and(|n| n.get(b"JavaScript").is_some())
     {
-        issue("6.6.1", "The document has document-level JavaScript", None, None, true);
+        issue("6.6.1", "The document has document-level JavaScript", None, None, false);
     }
 
     let objs = objects(doc);
@@ -94,13 +95,13 @@ pub fn verify_pdfx(doc: &Document, level: PdfxLevel) -> Vec<Issue> {
             && matches!(s, b"JavaScript" | b"Launch" | b"Sound" | b"Movie" | b"Rendition" | b"GoTo3DView")
             && is_action(d)
         {
-            issue("6.6.1", "A {} action isn't allowed", Some(String::from_utf8_lossy(s).into_owned()), None, true);
+            issue("6.6.1", "A {} action isn't allowed", Some(String::from_utf8_lossy(s).into_owned()), None, false);
         }
         if (ty == Some(b"Annot") || (sub.is_some() && d.get(b"Rect").is_some() && d.get(b"P").is_some()))
             && sub.is_some_and(|s| FORBIDDEN_ANNOTS.contains(&s))
         {
             let name = sub.map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
-            issue("6.5", "{} annotations aren't allowed", Some(name), None, true);
+            issue("6.5", "{} annotations aren't allowed", Some(name), None, false);
         }
         if ty == Some(b"Font") || (d.get(b"BaseFont").is_some() && sub.is_some()) {
             check_font(doc, d, "6.3", &mut issue);
@@ -133,7 +134,7 @@ pub(crate) fn pdfx_version(doc: &Document) -> Option<String> {
     if let Some(v) = info(doc, "GTS_PDFXVersion").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
         return Some(v);
     }
-    metadata(doc).and_then(|x| xmp::identifier(&x, xmp::PDFX_ID, "GTS_PDFXVersion"))
+    metadata(doc).and_then(|x| xmp::identifier(&x, xmp::PDFX_ID, "GTS_PDFXVersion")).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// Whether a PDF/X output intent exists, and whether it has a destination profile.

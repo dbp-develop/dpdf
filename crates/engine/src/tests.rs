@@ -6158,4 +6158,6 @@ fn pdfx_and_pdfua_verify_error_without_object_graph() {
     assert!(err.contains("object graph"), "{err}");
     let err = doc.preflight_run("pdfa-2b").expect_err("no graph");
     assert!(err.contains("object graph"), "{err}");
+    // A known profile with no graph is still a runtime failure message (automation maps it to Failed).
+    assert!(!err.contains("unknown preflight profile"), "{err}");
 }
