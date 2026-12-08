@@ -584,8 +584,114 @@ fn xml_has_unsafe_external_content(text: &str) -> bool {
     if text_has_unique_external_field_markers(&body) || classic_excel_dde_formula(&body.to_ascii_uppercase()) {
         return true;
     }
-    // Word `w:fldSimple w:instr="…"`, Excel formula attrs, etc. — not covered by character-data scan.
+    // Complex fields: LINK/DDE/… opcodes live in `w:instrText`, not in ordinary `w:t` prose.
+    if field_instruction_element_text_is_unsafe(text) {
+        return true;
+    }
+    // Word `w:fldSimple w:instr="…"`, Excel formula attrs, etc.
     field_instruction_attrs_are_unsafe(text)
+}
+
+/// True when `w:instrText` (or similar) element text carries external field opcodes.
+fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
+    let mut instr = String::new();
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        let after = rest.get(lt..).unwrap_or_default();
+        if after.starts_with("<!--") {
+            let end = after.find("-->").map(|i| i.saturating_add(3)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<?") {
+            let end = after.find("?>").map(|i| i.saturating_add(2)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            let end = after.find("]]>").map(|i| i.saturating_add(3)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("</") {
+            let end = after.find('>').map(|i| i.saturating_add(1)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<!") {
+            return true;
+        }
+        let Some(tag_end) = end_of_start_tag(after) else {
+            return true;
+        };
+        let tag = after.get(..tag_end).unwrap_or_default();
+        if is_field_instruction_element_start(tag) {
+            if is_self_closing_start(tag) {
+                rest = after.get(tag_end..).unwrap_or_default();
+                continue;
+            }
+            let following = after.get(tag_end..).unwrap_or_default();
+            match split_field_instruction_element_body(following) {
+                Some((inner, next)) => {
+                    if !instr.is_empty() {
+                        instr.push(' ');
+                    }
+                    instr.push_str(&decode_xml_char_refs(&xml_character_data(inner)));
+                    rest = next;
+                    continue;
+                }
+                None => {
+                    // Unclosed instrText — treat remainder as instruction text (fail closed).
+                    instr.push_str(&decode_xml_char_refs(&xml_character_data(following)));
+                    break;
+                }
+            }
+        }
+        rest = after.get(tag_end..).unwrap_or_default();
+    }
+    !instr.is_empty() && field_instruction_value_is_unsafe(&instr)
+}
+
+fn is_field_instruction_element_start(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    let after_lt = lower.strip_prefix('<').unwrap_or(lower.as_str());
+    let name_end = after_lt.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(after_lt.len());
+    let qname = after_lt.get(..name_end).unwrap_or("");
+    let local = qname.rsplit(':').next().unwrap_or(qname);
+    local == "instrtext"
+}
+
+/// Body of an `instrText` element and the remainder after its end tag.
+fn split_field_instruction_element_body(following: &str) -> Option<(&str, &str)> {
+    let lower = following.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower.get(search..)?.find("instrtext") {
+        let abs = search.saturating_add(rel);
+        let before = following.get(..abs).unwrap_or_default();
+        let Some(lt) = before.rfind("</") else {
+            search = abs.saturating_add(9);
+            continue;
+        };
+        let between = before.get(lt.saturating_add(2)..).unwrap_or_default();
+        let prefix_ok = between.is_empty()
+            || (between.ends_with(':')
+                && between
+                    .get(..between.len().saturating_sub(1))
+                    .unwrap_or_default()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')));
+        if !prefix_ok {
+            search = abs.saturating_add(9);
+            continue;
+        }
+        let after_name = following.get(abs.saturating_add("instrtext".len())..)?;
+        if let Some(gt) = after_name.find('>') {
+            let end = abs.saturating_add("instrtext".len()).saturating_add(gt).saturating_add(1);
+            return Some((following.get(..lt)?, following.get(end..)?));
+        }
+        search = abs.saturating_add(9);
+    }
+    None
 }
 
 /// Markers that are field/formula names, not ordinary English prose.
@@ -2235,6 +2341,28 @@ mod tests {
         store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{prose}</w:document>"#).as_bytes());
         let zip = finish_zip(&mut out, &mut central, 1);
         assert!(scrub_office_package(&zip).is_some());
+    }
+
+    #[test]
+    fn instr_text_link_and_dde_opcodes_are_refused() {
+        let link = r#"<w:instrText xml:space="preserve"> LINK Excel.Sheet.8 "C:\\secret.xlsx" "Sheet1!R1C1" </w:instrText>"#;
+        let dde = r#"<w:instrText> DDE MSExcel|C:\\Book1.xlsx!R1C1 </w:instrText>"#;
+        assert!(xml_has_unsafe_external_content(link));
+        assert!(xml_has_unsafe_external_content(dde));
+        assert!(field_instruction_element_text_is_unsafe(link));
+        assert!(!field_instruction_element_text_is_unsafe(r#"<w:t>Please link the import checklist about DDE.</w:t>"#));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{link}</w:document>"#).as_bytes());
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{dde}</w:document>"#).as_bytes());
+        let zip2 = finish_zip(&mut out2, &mut central2, 1);
+        assert!(scrub_office_package(&zip2).is_none());
     }
 
     #[test]
