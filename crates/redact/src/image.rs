@@ -134,8 +134,14 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     }
     // Samples under the mark are already the clear-bit pattern, but rewrite still when the original
     // keeps recoverable extras that only the rewrite path drops: `/Alternates`, `/DecodeParms`,
-    // or trailing decoded payload past the sample buffer. Verify counts those as residue too.
-    let needs_rewrite = changed > 0 || has_trailing || s.dict.contains(b"Alternates") || s.dict.contains(b"DecodeParms");
+    // `/Metadata` (XMP), `/OPI`, or trailing decoded payload past the sample buffer. Verify counts
+    // those as residue too (document-level sanitize does not strip XObject metadata).
+    let needs_rewrite = changed > 0
+        || has_trailing
+        || s.dict.contains(b"Alternates")
+        || s.dict.contains(b"DecodeParms")
+        || s.dict.contains(b"Metadata")
+        || s.dict.contains(b"OPI");
     if !needs_rewrite {
         return Some(None);
     }
@@ -143,5 +149,7 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     dict.remove(b"Length");
     dict.remove(b"DecodeParms");
     dict.remove(b"Alternates");
+    dict.remove(b"Metadata");
+    dict.remove(b"OPI");
     Some(Some(Stream::flate(dict, &data)))
 }

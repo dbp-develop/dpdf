@@ -214,7 +214,8 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
             }
             if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
                 let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
-                crate::interp::install_patterns(doc, &mut pat, &out.patterns, &out.replaced_patterns, &res, &page_content)?;
+                let replacements: Vec<(Vec<u8>, pdfcraft_cos::ObjRef)> = out.patterns.iter().map(|p| (p.name.clone(), p.obj)).collect();
+                crate::interp::install_patterns(doc, &mut pat, &replacements, &out.replaced_patterns, &res, &page_content)?;
                 if pat.is_empty() {
                     res.remove(b"Pattern");
                 } else {
