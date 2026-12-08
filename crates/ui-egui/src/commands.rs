@@ -238,6 +238,8 @@ impl PdfCraftApp {
                     state.store(&ctx, id);
                 }
             }
+            "view.focus_next_region" => self.focus_keyboard_region(true),
+            "view.focus_previous_region" => self.focus_keyboard_region(false),
             "view.palette" => self.palette_open = !self.palette_open,
             layout if crate::canvas::PageLayout::from_command(layout).is_some() => {
                 if let (Some(i), Some(layout)) = (active, crate::canvas::PageLayout::from_command(layout)) {

@@ -62,7 +62,9 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(window_controls::SIDE_GAP - 4.0);
                 }
-                if icons::button(ui, "house", button, app.active.is_none() && !app.combine_showing(), tl!("Home")).clicked() {
+                let home = icons::button(ui, "house", button, app.active.is_none() && !app.combine_showing(), tl!("Home"));
+                crate::keyboard_nav::land(&home, app, crate::keyboard_nav::KeyboardLanding::ChromeHome);
+                if home.clicked() {
                     app.active = None;
                     app.combine_tab.focused = false;
                 }
@@ -648,9 +650,18 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(6, 8)).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let mut rail_button = |ui: &mut egui::Ui, panel: RightPanel, icon: &str, tip: &str, has: bool| {
+            let rail_button = |ui: &mut egui::Ui,
+                               app: &mut PdfCraftApp,
+                               panel: RightPanel,
+                               icon: &str,
+                               tip: &str,
+                               has: bool,
+                               landing: Option<crate::keyboard_nav::KeyboardLanding>| {
                 let selected = app.right == Some(panel) && (app.mode == Mode::Read || app.docking.exposed(crate::docking::Panel::Inspector));
                 let r = icons::button(ui, icon, 34.0, selected, tl!(tip));
+                if let Some(landing) = landing {
+                    crate::keyboard_nav::land(&r, app, landing);
+                }
                 if has && !selected {
                     let c = r.rect.right_top() + vec2(-8.0, 8.0);
                     ui.painter().circle_filled(c, 3.0, t.accent);
@@ -659,17 +670,25 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     app.choose_right_panel(if selected { None } else { Some(panel) });
                 }
             };
-            rail_button(ui, RightPanel::Comments, "message-square-text", "Comments", has_comments);
-            rail_button(ui, RightPanel::Bookmarks, "bookmark", "Bookmarks", has_outline);
-            rail_button(ui, RightPanel::Pages, "files", "Page thumbnails", false);
-            rail_button(ui, RightPanel::Fields, "text-cursor-input", "Form fields", has_fields);
-            rail_button(ui, RightPanel::Layers, "layers", "Layers", has_layers);
-            rail_button(ui, RightPanel::Attachments, "paperclip", "Attachments", has_files);
-            rail_button(ui, RightPanel::Signatures, "signature", "Signatures", has_signatures);
+            rail_button(ui, app, RightPanel::Comments, "message-square-text", "Comments", has_comments, None);
+            rail_button(ui, app, RightPanel::Bookmarks, "bookmark", "Bookmarks", has_outline, None);
+            rail_button(ui, app, RightPanel::Pages, "files", "Page thumbnails", false, None);
+            rail_button(ui, app, RightPanel::Fields, "text-cursor-input", "Form fields", has_fields, None);
+            rail_button(ui, app, RightPanel::Layers, "layers", "Layers", has_layers, None);
+            rail_button(ui, app, RightPanel::Attachments, "paperclip", "Attachments", has_files, None);
+            rail_button(ui, app, RightPanel::Signatures, "signature", "Signatures", has_signatures, None);
             if has_check {
-                rail_button(ui, RightPanel::Accessibility, "accessibility", "Accessibility Checker", false);
+                rail_button(
+                    ui,
+                    app,
+                    RightPanel::Accessibility,
+                    "accessibility",
+                    "Accessibility Checker",
+                    false,
+                    Some(crate::keyboard_nav::KeyboardLanding::RightRailAccessibility),
+                );
             }
-            rail_button(ui, RightPanel::Tags, "tag", "Tags", false);
+            rail_button(ui, app, RightPanel::Tags, "tag", "Tags", false, Some(crate::keyboard_nav::KeyboardLanding::RightRailTags));
 
             // Page navigation cluster at the bottom (as in Acrobat's rail).
             let view = &mut app.views[index];

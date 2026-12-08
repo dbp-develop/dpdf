@@ -228,6 +228,25 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("view.previous_view", "Previous view", None, Some(Shortcut::cmd("[")), Document, "chevron-left"),
     c("view.next_view", "Next view", None, Some(Shortcut::cmd("]")), Document, "chevron-right"),
     c("view.focus_page_input", "Go to page…", VIEW, Some(Shortcut::cmd_shift("N")), Document, "text-cursor-input"),
+    // F6 / Shift+F6 cycle chrome regions (document, Tags rail, Accessibility rail, open panel,
+    // Home, left tools). `c` keeps in_text true so F6 still runs after DocumentPage lands in the
+    // page-input TextEdit (`ct` would leave the shortcut to the field and strand navigation).
+    c(
+        "view.focus_next_region",
+        "Next keyboard region",
+        VIEW,
+        Some(Shortcut { command: false, shift: false, mac_ctrl: false, key: "F6" }),
+        Nothing,
+        "panels-top-left",
+    ),
+    c(
+        "view.focus_previous_region",
+        "Previous keyboard region",
+        VIEW,
+        Some(Shortcut { command: false, shift: true, mac_ctrl: false, key: "F6" }),
+        Nothing,
+        "panels-top-left",
+    ),
     c("ui.dock.reset", "Reset panel layout", VIEW, None, Nothing, "settings"),
     c("view.theme", "Switch light / dark theme", None, None, Nothing, "moon"),
     c("view.theme.system", "Use system setting", None, None, Nothing, "settings"),

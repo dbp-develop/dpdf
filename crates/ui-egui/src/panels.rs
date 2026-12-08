@@ -35,7 +35,7 @@ pub fn left_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     );
 }
 
-fn panel_header(ui: &mut egui::Ui, t: &Tokens, title: &str, back: bool) -> (bool, bool) {
+fn panel_header(ui: &mut egui::Ui, t: &Tokens, title: &str, back: bool, app: Option<&mut PdfCraftApp>) -> (bool, bool) {
     let mut go_back = false;
     let mut close = false;
     ui.horizontal(|ui| {
@@ -47,7 +47,11 @@ fn panel_header(ui: &mut egui::Ui, t: &Tokens, title: &str, back: bool) -> (bool
         let title_width = (ui.available_width() - 26.0 - ui.spacing().item_spacing.x).max(1.0);
         ui.add_sized([title_width, 26.0], egui::Label::new(egui::RichText::new(tl!(title)).font(theme::semibold(15.5)).color(t.text)).truncate())
             .on_hover_text(tl!(title));
-        if icons::button(ui, "x", 26.0, false, tl!("Close panel")).clicked() {
+        let close_btn = icons::button(ui, "x", 26.0, false, tl!("Close panel"));
+        if let Some(app) = app {
+            crate::keyboard_nav::land(&close_btn, app, crate::keyboard_nav::KeyboardLanding::LeftTools);
+        }
+        if close_btn.clicked() {
             close = true;
         }
     });
@@ -76,7 +80,7 @@ const TOOL_CATEGORIES: &[ToolCategory] = &[
 ];
 
 fn all_tools(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let (_, close) = panel_header(ui, t, "All tools", false);
+    let (_, close) = panel_header(ui, t, "All tools", false, Some(app));
     if close {
         app.left_open = false;
     }
@@ -170,7 +174,7 @@ fn tool_row(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup) -> egui::Response {
 }
 
 fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static ToolGroup) {
-    let (back, close) = panel_header(ui, t, g.label, true);
+    let (back, close) = panel_header(ui, t, g.label, true, Some(app));
     if back {
         app.left = LeftPanel::AllTools;
         app.mode = crate::Mode::AllTools;
@@ -537,6 +541,10 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let bm_editable = app.session.get(id).is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
     // Prepare a form is open: the Fields panel orders tabs.
     let preparing = app.is_preparing();
+    // Taken before the panel borrows `app` fields for its body.
+    let land_right_panel = app.take_keyboard_landing(crate::keyboard_nav::KeyboardLanding::RightPanel);
+    // A dialog, prompt or the palette owns the keyboard: the panel leaves Escape / Alt+arrows to it.
+    let modal = app.modal_open() || app.palette_open;
     {
         let Some(doc) = app.session.get(id) else { return };
         let info = &doc.info;
@@ -547,8 +555,6 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         let tags_state = &mut app.tags_state;
         let compare = &app.compare;
         let comment_allowed = doc.allows_annotation();
-        // A dialog or the palette owns the keyboard: the panel leaves Escape to it.
-        let modal = app.dialog.is_some() || app.palette_open;
         egui::Frame::NONE
             .fill(t.panel)
             .inner_margin(egui::Margin { left: 14, right: 12, top: 12, bottom: 8 })
@@ -578,7 +584,12 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         ui.label(egui::RichText::new(picked).font(theme::medium(12.0)).color(t.accent_text));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, "x", 26.0, false, tl!("Close")).clicked() {
+                        let close_btn = icons::button(ui, "x", 26.0, false, tl!("Close"));
+                        // F6 lands here so Tab continues into the panel's controls.
+                        if land_right_panel {
+                            close_btn.request_focus();
+                        }
+                        if close_btn.clicked() {
                             close = true;
                         }
                         // Right to left: close, "…", filter, search (Acrobat's order left to right).
@@ -729,7 +740,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     RightPanel::Tags => {
                         let tags = tags_state.tags(doc);
                         let content = tags_state.content(doc);
-                        let (page, edit) = crate::tags_ui::panel(ui, &t, id, &tags, &content, tags_state, doc.allows_modification());
+                        let (page, edit) = crate::tags_ui::panel(ui, &t, id, &tags, &content, tags_state, doc.allows_modification() && !modal);
                         if let Some(page) = page {
                             nav = Some(Nav::Page(page));
                         }

@@ -1,5 +1,6 @@
 # UI and interaction parity
 
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (`a11y.keyboard-only` partial: F6 regions, Tags via Enter, Alt+↑/↓ tag reorder) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-11 · **Change:** minor (column select #740, multi-object move #844, Shift-⌘-G #810 fixed) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
 How PdfCraft's tools, panels, shortcuts and feel compare with Acrobat Pro's current interface (the
@@ -64,7 +65,7 @@ No dump of Acrobat's menu tree has been diffed against the registry yet (gap 24)
 |---|---|---|---|
 | Platform shortcuts for registered commands | yes | yes; ⌘ on macOS, Ctrl elsewhere (#695) | shipped; find bar still shows ⌘ on Windows (#746) |
 | Keyboard shortcuts reference | yes | yes | shipped |
-| Full keyboard operation of the app | yes | no | planned (`a11y.keyboard-only`, P0) |
+| Full keyboard operation of the app | yes | F6 regions, Tags via Enter, Alt+↑/↓ tag reorder; menus/canvas incomplete | partial (`a11y.keyboard-only`, P0) |
 | Shift-⌘-G finds previous | yes | yes (#810 fixed) | shipped |
 
 ## Dialogs and preferences

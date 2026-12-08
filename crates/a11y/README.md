@@ -21,4 +21,6 @@ let html = report_html(&report, "file.pdf", "2026-10-02", "en", &in_english);  /
 - The report is a self-contained HTML page. Fixes that edit the document (language, title, tab
   order) live in the engine (`Document::accessibility_fix`).
 
-Not yet: autotagging, the Tags/Order/Content panels, the Reading Order tool (M12.1–M12.2).
+Partial elsewhere: text-only auto-tag apply, Tags panel property/sibling edits (including Alt+↑/↓),
+and F6 keyboard region focus in `ui-egui`. Not yet: mixed-content autotag, visual Reading Order
+overlays, table editor (M12.1–M12.2).

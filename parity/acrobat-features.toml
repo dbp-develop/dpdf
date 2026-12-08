@@ -8417,11 +8417,11 @@ title = "Full keyboard operation of the app"
 area = "M"
 tier = "P0"
 milestone = "M14"
-status = "planned"
-commands = []
+status = "partial"
+commands = ["view.focus_next_region", "view.focus_previous_region", "a11y.tags"]
 tools = []
-evidence = []
-notes = ""
+evidence = ["crates/ui-egui/tests/accessibility.rs::f6_focuses_the_tags_rail_and_enter_opens_the_panel", "crates/ui-egui/tests/accessibility.rs::f6_then_shift_f6_returns_to_the_document_page_box", "crates/ui-egui/tests/accessibility.rs::f6_key_still_cycles_while_the_page_input_text_edit_has_focus", "crates/ui-egui/tests/accessibility.rs::alt_arrows_reorder_tags_while_a_tag_row_button_keeps_focus", "crates/ui-egui/src/keyboard_nav.rs::regions_include_only_home_without_a_document", "crates/ui-egui/src/keyboard_nav.rs::read_mode_omits_left_tools_even_when_left_open", "crates/ui-egui/src/keyboard_nav.rs::full_screen_with_a_document_omits_every_region", "crates/ui-egui/tests/ui.rs::document_tabs_expose_selection_and_activate_from_keyboard"]
+notes = "F6 / Shift+F6 cycle focus among the document page box, the Tags and Accessibility rail buttons, an open right panel, Home, and the left tools panel. Enter/Space activate focused icon buttons (including opening Tags). Alt+↑/↓ reorder a selected tag among siblings in the Tags panel. Document tabs, form fields and many chrome buttons already take Tab/Enter. Menus, the full tool catalogue, canvas object editing, dialogs without a focus trap, and a complete screen-reader audit remain. Drive F6 through the opt-in UI control channel (`ui.command view.focus_next_region` or `ui.key F6`)."
 
 [[feature]]
 id = "a11y.checker"
@@ -8877,7 +8877,7 @@ status = "partial"
 commands = []
 tools = ["accessibility_move_tag"]
 evidence = ["crates/a11y/src/tests.rs::sibling_tags_move_in_reading_order_without_changing_content", "crates/automation/tests/automation.rs::accessibility_check_report_and_fixes_through_tools"]
-notes = "The headless tool can move a reachable indirect tag before or after a direct sibling in their parent's /K array as one undoable edit. It preserves page content and rejects ambiguous children. The visual Reading Order tool, inline tags, arbitrary retagging, and moving across parents remain planned."
+notes = "The headless tool can move a reachable indirect tag before or after a direct sibling in their parent's /K array as one undoable edit. The Tags panel exposes the same edit with buttons and Alt+↑/↓. It preserves page content and rejects ambiguous children. The visual Reading Order tool (numbered page overlays), inline tags, arbitrary retagging, and moving across parents remain planned."
 
 [[feature]]
 id = "a11y.tags-panel"
@@ -8937,7 +8937,7 @@ status = "partial"
 commands = ["a11y.tags"]
 tools = ["accessibility_move_tag"]
 evidence = ["crates/ui-egui/tests/accessibility.rs::tags_panel_moves_a_tag_within_its_siblings", "crates/a11y/src/tests.rs::sibling_tags_move_in_reading_order_without_changing_content", "crates/automation/tests/automation.rs::accessibility_check_report_and_fixes_through_tools"]
-notes = "The Tags panel moves a selected reachable indirect tag earlier or later among direct siblings, preserving page appearance and making one undoable reading-order edit. It does not yet show page-content order visually, edit direct tag dictionaries, move across parents, or reorder arbitrary content."
+notes = "The Tags panel moves a selected reachable indirect tag earlier or later among direct siblings (buttons or Alt+↑/↓), preserving page appearance and making one undoable reading-order edit. It does not yet show page-content order visually, edit direct tag dictionaries, move across parents, or reorder arbitrary content."
 
 [[feature]]
 id = "a11y.content-panel"
