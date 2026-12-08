@@ -773,37 +773,179 @@ fn part_looks_like_nested_office_package(name_lower: &str, data: &[u8]) -> bool 
     looks_like_ooxml_zip_bytes(data)
 }
 
+fn is_zip_local_or_eocd_signature(data: &[u8]) -> bool {
+    data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") || data.starts_with(b"PK\x07\x08")
+}
+
+/// Cap how many ZIP entry names we inspect when sniffing nested OOXML.
+const MAX_NESTED_ZIP_NAMES: usize = 512;
+
 fn looks_like_ooxml_zip_bytes(data: &[u8]) -> bool {
-    if data.len() < 4 {
+    if data.len() < 4 || !is_zip_local_or_eocd_signature(data) {
         return false;
     }
-    let sig_ok = data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") || data.starts_with(b"PK\x07\x08");
-    if !sig_ok {
-        return false;
+    // Prefer central-directory / full ZIP parse so a large leading entry cannot hide OPC roots
+    // past a fixed byte window.
+    let entries = read_zip(data);
+    for entry in entries.iter().take(MAX_NESTED_ZIP_NAMES) {
+        if zip_entry_name_looks_like_opc_root(&entry.name) {
+            return true;
+        }
     }
-    // Local file headers embed entry names; sample enough to see OPC roots.
-    let sample = data.get(..data.len().min(16_384)).unwrap_or(data);
-    let lower = String::from_utf8_lossy(sample).to_ascii_lowercase();
-    lower.contains("[content_types].xml")
-        || lower.contains("word/")
-        || lower.contains("xl/")
-        || lower.contains("ppt/")
-        || lower.contains("_rels/.rels")
+    // Also walk central-directory / local header names without relying on inflate success.
+    for name in zip_entry_names_capped(data, MAX_NESTED_ZIP_NAMES) {
+        if zip_entry_name_looks_like_opc_root(&name) {
+            return true;
+        }
+    }
+    // Ambiguous PK archive we could not classify as non-Office — fail closed in nested-part context.
+    entries.is_empty()
+}
+
+fn zip_entry_name_looks_like_opc_root(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase().replace('\\', "/");
+    let trim = lower.trim_start_matches('/');
+    trim == "[content_types].xml"
+        || trim.starts_with("word/")
+        || trim.starts_with("xl/")
+        || trim.starts_with("ppt/")
+        || trim == "_rels/.rels"
+        || trim.starts_with("_rels/")
+}
+
+/// Collect ZIP entry names from the central directory (preferred) or local headers.
+fn zip_entry_names_capped(bytes: &[u8], max_names: usize) -> Vec<String> {
+    if max_names == 0 {
+        return Vec::new();
+    }
+    if let Some(names) = zip_central_entry_names(bytes, max_names)
+        && !names.is_empty()
+    {
+        return names;
+    }
+    zip_local_entry_names(bytes, max_names)
+}
+
+fn zip_central_entry_names(bytes: &[u8], max_names: usize) -> Option<Vec<String>> {
+    let eocd = find_zip_eocd(bytes)?;
+    let total = u16_from_le(bytes, eocd.saturating_add(10))? as usize;
+    let central_size = u32_from_le(bytes, eocd.saturating_add(12))? as usize;
+    let central_off = u32_from_le(bytes, eocd.saturating_add(16))? as usize;
+    if total == 0 || central_off >= bytes.len() {
+        return None;
+    }
+    if central_off.saturating_add(central_size) > bytes.len() {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut at = central_off;
+    let limit = total.min(max_names);
+    for _ in 0..limit {
+        if at.saturating_add(46) > bytes.len() {
+            break;
+        }
+        if bytes.get(at..at.saturating_add(4)) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            break;
+        }
+        let name_len = u16_from_le(bytes, at.saturating_add(28))? as usize;
+        let extra_len = u16_from_le(bytes, at.saturating_add(30))? as usize;
+        let comment_len = u16_from_le(bytes, at.saturating_add(32))? as usize;
+        let name_at = at.saturating_add(46);
+        let next = name_at.saturating_add(name_len).saturating_add(extra_len).saturating_add(comment_len);
+        if name_len > 1_024 || next > bytes.len() {
+            break;
+        }
+        let Some(name_bytes) = bytes.get(name_at..name_at.saturating_add(name_len)) else {
+            break;
+        };
+        names.push(String::from_utf8_lossy(name_bytes).into_owned());
+        at = next;
+    }
+    Some(names)
+}
+
+fn zip_local_entry_names(bytes: &[u8], max_names: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut at = 0usize;
+    while names.len() < max_names && at.saturating_add(30) <= bytes.len() {
+        if bytes.get(at..at.saturating_add(4)) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+            break;
+        }
+        let comp = match u32_from_le(bytes, at.saturating_add(18)) {
+            Some(v) => v as usize,
+            None => break,
+        };
+        let name_len = match u16_from_le(bytes, at.saturating_add(26)) {
+            Some(v) => v as usize,
+            None => break,
+        };
+        let extra_len = match u16_from_le(bytes, at.saturating_add(28)) {
+            Some(v) => v as usize,
+            None => break,
+        };
+        let name_at = at.saturating_add(30);
+        let data_at = name_at.saturating_add(name_len).saturating_add(extra_len);
+        if name_len > 1_024 || data_at > bytes.len() {
+            break;
+        }
+        if let Some(name_bytes) = bytes.get(name_at..name_at.saturating_add(name_len)) {
+            names.push(String::from_utf8_lossy(name_bytes).into_owned());
+        }
+        at = data_at.saturating_add(comp);
+    }
+    names
+}
+
+fn find_zip_eocd(bytes: &[u8]) -> Option<usize> {
+    // EOCD is at least 22 bytes; comment may extend it. Scan from the end with a cap.
+    let min = 22usize;
+    if bytes.len() < min {
+        return None;
+    }
+    let scan_from = bytes.len().saturating_sub(65_535 + min);
+    let mut i = bytes.len().saturating_sub(min);
+    while i >= scan_from {
+        if bytes.get(i..i.saturating_add(4)) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
+            return Some(i);
+        }
+        if i == 0 {
+            break;
+        }
+        i = i.saturating_sub(1);
+    }
+    None
+}
+
+fn u16_from_le(bytes: &[u8], at: usize) -> Option<u16> {
+    let b = bytes.get(at..at.saturating_add(2))?;
+    Some(u16::from_le_bytes([*b.first()?, *b.get(1)?]))
+}
+
+fn u32_from_le(bytes: &[u8], at: usize) -> Option<u32> {
+    let b = bytes.get(at..at.saturating_add(4))?;
+    Some(u32::from_le_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
 }
 
 /// `[Content_Types].xml` advertising nested Office packages (Default Extension or Override).
 fn content_types_declare_nested_office_package(text: &str) -> bool {
     for_each_start_tag(text, |tag| {
-        let lower = tag.to_ascii_lowercase();
-        if lower.contains("<default")
-            && let Some(ext) = attr(tag, "Extension").or_else(|| attr(tag, "extension"))
-        {
-            let ext = decode_xml_char_refs(&ext).trim().to_ascii_lowercase();
-            if name_has_nested_office_package_extension(&format!("x.{ext}")) {
-                return true;
+        let local = local_element_name(tag);
+        if local == "default" {
+            if let Some(ext) = attr(tag, "Extension").or_else(|| attr(tag, "extension")) {
+                let ext = decode_xml_char_refs(&ext).trim().to_ascii_lowercase();
+                if name_has_nested_office_package_extension(&format!("x.{ext}")) {
+                    return true;
+                }
+            }
+            // Default may map a non-Office extension onto a package MIME type.
+            if let Some(ct) = attr(tag, "ContentType").or_else(|| attr(tag, "contenttype")) {
+                let ct = decode_xml_char_refs(&ct).to_ascii_lowercase();
+                if content_type_is_nested_office_package(&ct) {
+                    return true;
+                }
             }
         }
-        if lower.contains("<override") {
+        if local == "override" {
             if let Some(ct) = attr(tag, "ContentType").or_else(|| attr(tag, "contenttype")) {
                 let ct = decode_xml_char_refs(&ct).to_ascii_lowercase();
                 if content_type_is_nested_office_package(&ct) {
@@ -2669,6 +2811,62 @@ mod tests {
         store_entry(&mut out3, &mut central3, "word/media/image1.png", &[0x89, b'P', b'N', b'G']);
         let zip3 = finish_zip(&mut out3, &mut central3, 2);
         assert!(scrub_office_package(&zip3).is_some());
+    }
+
+    #[test]
+    fn ooxml_zip_sniff_finds_opc_roots_past_large_leading_entry() {
+        // A >16KiB first entry must not hide later OPC roots from the sniff.
+        let padding = vec![0u8; 20_000];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "padding.bin", &padding);
+        store_entry(
+            &mut out,
+            &mut central,
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        store_entry(&mut out, &mut central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        let zip = finish_zip(&mut out, &mut central, 3);
+        assert!(zip.len() > 16_384, "fixture must exceed the old 16KiB window");
+        assert!(looks_like_ooxml_zip_bytes(&zip));
+        assert!(part_looks_like_nested_office_package("word/afchunk_hidden", &zip));
+
+        let mut outer = Vec::new();
+        let mut outer_central = Vec::new();
+        store_entry(&mut outer, &mut outer_central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        store_entry(&mut outer, &mut outer_central, "word/afchunk_hidden", &zip);
+        let outer_zip = finish_zip(&mut outer, &mut outer_central, 2);
+        assert!(scrub_office_package(&outer_zip).is_none());
+    }
+
+    #[test]
+    fn content_types_detects_prefixed_default_and_package_mime() {
+        let prefixed = r#"<?xml version="1.0"?>
+<Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types">
+<ct:Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+<ct:Override PartName="/word/afchunk1.bin" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+</Types>"#;
+        assert!(content_types_declare_nested_office_package(prefixed));
+
+        let default_mime_only = r#"<?xml version="1.0"?><Types>
+<Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+</Types>"#;
+        assert!(content_types_declare_nested_office_package(default_mime_only));
+
+        let benign = r#"<?xml version="1.0"?><Types>
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        assert!(!content_types_declare_nested_office_package(benign));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "[Content_Types].xml", prefixed.as_bytes());
+        store_entry(&mut out, &mut central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        let zip = finish_zip(&mut out, &mut central, 2);
+        assert!(scrub_office_package(&zip).is_none());
     }
 
     #[test]
