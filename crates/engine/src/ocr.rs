@@ -316,6 +316,20 @@ mod tests {
         }
     }
 
+    /// A crop that unions several detector boxes must not keep or drop the whole string on one
+    /// 50% area test: each word is filtered on its own box (see `assign_words` in pdfcraft-ocr).
+    #[test]
+    fn already_on_page_is_decided_per_word_box_not_a_line_union() {
+        let existing = [[0.0, 0.0, 50.0, 10.0]];
+        let unioned = [0.0, 0.0, 100.0, 10.0];
+        // Half covered: a single Word on the union would sit on the keep/drop knife-edge.
+        assert!((covered(unioned, &existing) - 0.5).abs() < 1e-5);
+        let left = [0.0, 0.0, 50.0, 10.0];
+        let right = [50.0, 0.0, 100.0, 10.0];
+        assert!(covered(left, &existing) >= ALREADY_ON_PAGE, "left word is the page text again");
+        assert!(covered(right, &existing) < ALREADY_ON_PAGE, "right word is only in the picture");
+    }
+
     #[test]
     fn coverage_of_overlapping_or_broken_boxes_stays_between_zero_and_one() {
         // A glyph drawn twice (fake bold) does not cover more than the whole word.

@@ -10,6 +10,8 @@ use crate::OcrError;
 
 const HEIGHT: usize = 48;
 const MAX_WIDTH: usize = 4096;
+/// PaddleOCR / RapidOCR expect OpenCV BGR: tensor plane `i` reads RGB byte `BGR_FROM_RGB[i]`.
+const BGR_FROM_RGB: [usize; 3] = [2, 1, 0];
 
 /// How close a preferred letter has to be, on the model's softmax probability, before it
 /// replaces the winner. A lead larger than this stays, including a letter from another language.
@@ -88,14 +90,14 @@ impl PpOcr {
                 let sx = left as f64 + ((x as f64 + 0.5) * cw as f64 / resized as f64 - 0.5).max(0.0);
                 let (x0, y0) = (sx.floor() as usize, sy.floor() as usize);
                 let (fx, fy) = ((sx - x0 as f64) as f32, (sy - y0 as f64) as f32);
-                for c in 0..3 {
+                for (plane_c, src_c) in BGR_FROM_RGB.iter().copied().enumerate() {
                     let sample = |xx: usize, yy: usize| {
-                        let offset = (yy.min(bottom - 1) * width as usize + xx.min(right - 1)) * 3 + c;
+                        let offset = (yy.min(bottom - 1) * width as usize + xx.min(right - 1)) * 3 + src_c;
                         rgb.get(offset).copied().unwrap_or(255) as f32
                     };
                     let a = sample(x0, y0) * (1.0 - fx) + sample(x0 + 1, y0) * fx;
                     let b = sample(x0, y0 + 1) * (1.0 - fx) + sample(x0 + 1, y0 + 1) * fx;
-                    data[c * plane + y * tensor_width + x] = (a * (1.0 - fy) + b * fy) / 127.5 - 1.0;
+                    data[plane_c * plane + y * tensor_width + x] = (a * (1.0 - fy) + b * fy) / 127.5 - 1.0;
                 }
             }
         }
@@ -211,6 +213,25 @@ mod tests {
         assert_eq!(preferred_near(&gap, &['\0', ' ', 'à', 'å'], "å", 1), 1);
         let foreign = [0.0, 0.99, 0.001];
         assert_eq!(decode(&foreign, &['\0', 'ä', 'é'], "é").unwrap(), "ä");
+    }
+
+    /// Plane 0 is blue and plane 2 is red (OpenCV BGR). Identity RGB would put red on plane 0.
+    #[test]
+    fn the_recogniser_tensor_is_bgr_not_rgb() {
+        assert_eq!(BGR_FROM_RGB, [2, 1, 0]);
+        // Pure red RGB: B=0, G=0, R=255 → planes (−1, −1, +1) after /127.5 − 1.
+        let rgb = [255u8, 0, 0];
+        let planes: [f32; 3] = std::array::from_fn(|plane_c| {
+            let src = BGR_FROM_RGB[plane_c];
+            rgb[src] as f32 / 127.5 - 1.0
+        });
+        assert!((planes[0] - (-1.0)).abs() < 1e-5, "blue plane of red pixel: {:?}", planes);
+        assert!((planes[1] - (-1.0)).abs() < 1e-5, "green plane: {:?}", planes);
+        assert!((planes[2] - 1.0).abs() < 1e-5, "red plane: {:?}", planes);
+        // Pure blue would be the opposite — catches an accidental RGB layout.
+        let blue = [0u8, 0, 255];
+        let blue_planes: [f32; 3] = std::array::from_fn(|plane_c| blue[BGR_FROM_RGB[plane_c]] as f32 / 127.5 - 1.0);
+        assert!((blue_planes[0] - 1.0).abs() < 1e-5 && (blue_planes[2] - (-1.0)).abs() < 1e-5, "{blue_planes:?}");
     }
 
     #[test]

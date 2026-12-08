@@ -283,11 +283,12 @@ impl Ocr {
         let mut result = Vec::new();
         for words in lines {
             let mut read = Vec::new();
-            for rect in line_pieces(words) {
-                let text = reader.recognize(rgb, width, height, rect, preferred)?;
-                if !text.is_empty() {
-                    read.push(Word { text, rect });
-                }
+            for piece in line_pieces(words) {
+                let Some(crop) = piece_rect(&piece) else { continue };
+                let text = reader.recognize(rgb, width, height, crop, preferred)?;
+                // Keep each detector box: the "already on the page" filter is a 50% area test
+                // per Word, and a unioned crop would keep or drop the whole string at once.
+                read.extend(assign_words(&piece, &text));
             }
             if !read.is_empty() {
                 result.push(Line { words: read });
@@ -299,25 +300,87 @@ impl Ocr {
 
 const PIECE_ASPECT: f32 = 40.0;
 
-/// Gather word boxes into pieces no wider than [`PIECE_ASPECT`] heights so a long line is read
-/// in parts instead of failing the page.
-fn line_pieces(words: &[[f32; 4]]) -> Vec<[f32; 4]> {
-    let union = |a: [f32; 4], b: [f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+fn piece_rect(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
+    boxes.iter().copied().reduce(union_rect)
+}
+
+/// Gather detector word boxes into pieces no wider than [`PIECE_ASPECT`] heights so a long line
+/// is read in parts instead of failing the page. Each piece keeps its constituent boxes so the
+/// recognised text can be assigned back for overlap filtering.
+fn line_pieces(words: &[[f32; 4]]) -> Vec<Vec<[f32; 4]>> {
     let aspect = |r: [f32; 4]| (r[2] - r[0]) / (r[3] - r[1]).max(1.0);
     let mut pieces = Vec::new();
-    let mut current: Option<[f32; 4]> = None;
+    let mut current: Vec<[f32; 4]> = Vec::new();
     for w in words.iter().copied().filter(|w| w.iter().all(|v| v.is_finite())) {
-        current = Some(match current {
-            Some(c) if aspect(union(c, w)) > PIECE_ASPECT => {
-                pieces.push(c);
-                w
-            }
-            Some(c) => union(c, w),
-            None => w,
-        });
+        if let Some(c) = piece_rect(&current)
+            && aspect(union_rect(c, w)) > PIECE_ASPECT
+        {
+            pieces.push(std::mem::take(&mut current));
+        }
+        current.push(w);
     }
-    pieces.extend(current);
+    if !current.is_empty() {
+        pieces.push(current);
+    }
     pieces
+}
+
+/// Map a piece's recognised string onto the detector boxes that formed its crop.
+fn assign_words(boxes: &[[f32; 4]], text: &str) -> Vec<Word> {
+    let text = text.trim();
+    if text.is_empty() || boxes.is_empty() {
+        return Vec::new();
+    }
+    if boxes.len() == 1 {
+        return match boxes.first() {
+            Some(&rect) => vec![Word { text: text.to_string(), rect }],
+            None => Vec::new(),
+        };
+    }
+    let parts: Vec<&str> = text.split_whitespace().filter(|p| !p.is_empty()).collect();
+    if parts.len() == boxes.len() {
+        return parts.iter().zip(boxes.iter()).map(|(t, &rect)| Word { text: (*t).to_string(), rect }).collect();
+    }
+    assign_by_width(boxes, text)
+}
+
+/// Split `text` across `boxes` by relative width when whitespace tokenisation does not match.
+fn assign_by_width(boxes: &[[f32; 4]], text: &str) -> Vec<Word> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let widths: Vec<f32> = boxes.iter().map(|r| (r[2] - r[0]).max(0.0)).collect();
+    let total: f32 = widths.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return match boxes.first() {
+            Some(&rect) => vec![Word { text: text.to_string(), rect }],
+            None => Vec::new(),
+        };
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &rect) in boxes.iter().enumerate() {
+        let end = if i + 1 == boxes.len() {
+            chars.len()
+        } else {
+            let share = ((chars.len() as f32) * (widths.get(i).copied().unwrap_or(0.0) / total)).round() as usize;
+            start.saturating_add(share).min(chars.len())
+        };
+        if end > start {
+            let s: String = chars.get(start..end).unwrap_or(&[]).iter().collect();
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(Word { text: trimmed.to_string(), rect });
+            }
+        }
+        start = end;
+    }
+    out
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the
@@ -536,6 +599,55 @@ mod tests {
     fn missing_models_message_is_for_end_users() {
         let message = OcrError::NoModels.to_string();
         assert!(!message.contains("cargo") && message.contains("PDFCRAFT_MODELS"), "{message}");
+    }
+
+    /// Detector boxes that fit in one crop stay as separate Words after recognition, so the
+    /// "already on the page" 50% area filter can keep or drop each word on its own box.
+    #[test]
+    fn latin_pieces_keep_detector_word_boxes() {
+        let boxes = [[0.0, 0.0, 40.0, 10.0], [45.0, 0.0, 90.0, 10.0]];
+        let pieces = line_pieces(&boxes);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0], boxes, "a short line must not collapse to a union rect");
+        let crop = piece_rect(&pieces[0]).unwrap();
+        assert_eq!(crop, [0.0, 0.0, 90.0, 10.0]);
+        let words = assign_words(&pieces[0], "Hello World");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0], Word { text: "Hello".into(), rect: boxes[0] });
+        assert_eq!(words[1], Word { text: "World".into(), rect: boxes[1] });
+    }
+
+    #[test]
+    fn a_single_piece_word_keeps_its_box() {
+        let boxes = [[1.0, 2.0, 30.0, 12.0]];
+        assert_eq!(assign_words(&boxes, "café"), vec![Word { text: "café".into(), rect: boxes[0] }]);
+        assert!(assign_words(&boxes, "   ").is_empty());
+        assert!(assign_words(&[], "x").is_empty());
+    }
+
+    /// A piece wider than [`PIECE_ASPECT`] heights is split so recognition does not see one huge crop.
+    #[test]
+    fn long_lines_split_before_the_aspect_limit() {
+        // PIECE_ASPECT is 40; aspect > 40 splits. Union width 401 / height 10 = 40.1.
+        let a = [0.0, 0.0, 200.0, 10.0];
+        let b = [210.0, 0.0, 401.0, 10.0];
+        let pieces = line_pieces(&[a, b]);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert_eq!(pieces[0], vec![a]);
+        assert_eq!(pieces[1], vec![b]);
+    }
+
+    /// When tokenisation does not match the detector, text is still assigned per box (by width),
+    /// never as one Word on the unioned crop.
+    #[test]
+    fn mismatched_tokens_still_emit_per_box_words() {
+        let boxes = [[0.0, 0.0, 50.0, 10.0], [60.0, 0.0, 100.0, 10.0]];
+        let words = assign_words(&boxes, "unbroken");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].rect, boxes[0]);
+        assert_eq!(words[1].rect, boxes[1]);
+        assert!(!words[0].text.is_empty() && !words[1].text.is_empty(), "{words:?}");
+        assert_eq!(format!("{}{}", words[0].text, words[1].text), "unbroken");
     }
 
     /// End to end on rendered text, when the models are installed (`cargo xtask models`).
