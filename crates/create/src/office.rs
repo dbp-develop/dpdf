@@ -780,13 +780,18 @@ fn xml_has_unsafe_external_content(text: &str) -> bool {
     field_instruction_attrs_are_unsafe(text)
 }
 
+/// Cap nested `w:fldChar` depth so hostile markup cannot grow the stack without bound.
+const MAX_FIELD_NESTING: usize = 64;
+
 /// True when `w:instrText` (or similar) element text carries external field opcodes.
 ///
 /// Adjacent runs inside one complex field are concatenated with no inserted spaces
-/// (so `LI`+`NK` still matches). `w:fldChar` begin/separate/end resets the buffer so
-/// a prior `PAGE` field cannot merge into a later `LINK` as `PAGELINK`.
+/// (so `LI`+`NK` still matches). A stack of buffers tracks nesting: `begin` pushes,
+/// `end` pops/checks, `separate` clears only the current depth — so an inner field
+/// cannot discard an outer prefix (`LI` … nested PAGE … `NK` still yields `LINK`).
 fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
-    let mut instr = String::new();
+    // Index 0 is the root buffer for instrText outside any fldChar / after pop-to-root.
+    let mut stack: Vec<String> = vec![String::new()];
     let mut rest = xml;
     while let Some(lt) = rest.find('<') {
         let after = rest.get(lt..).unwrap_or_default();
@@ -818,10 +823,9 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
         };
         let tag = after.get(..tag_end).unwrap_or_default();
         if is_fld_char_element_start(tag) {
-            if field_instruction_buffer_is_unsafe(&instr) {
+            if apply_fld_char_to_instr_stack(&mut stack, fld_char_type(tag)) {
                 return true;
             }
-            instr.clear();
             rest = after.get(tag_end..).unwrap_or_default();
             continue;
         }
@@ -834,20 +838,77 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
             match split_field_instruction_element_body(following) {
                 Some((inner, next)) => {
                     // Within one field, OOXML concatenates runs with no inserted whitespace.
-                    instr.push_str(&decode_xml_char_refs(&xml_character_data(inner)));
+                    if let Some(top) = stack.last_mut() {
+                        top.push_str(&decode_xml_char_refs(&xml_character_data(inner)));
+                    }
                     rest = next;
                     continue;
                 }
                 None => {
                     // Unclosed instrText — treat remainder as instruction text (fail closed).
-                    instr.push_str(&decode_xml_char_refs(&xml_character_data(following)));
+                    if let Some(top) = stack.last_mut() {
+                        top.push_str(&decode_xml_char_refs(&xml_character_data(following)));
+                    }
                     break;
                 }
             }
         }
         rest = after.get(tag_end..).unwrap_or_default();
     }
-    field_instruction_buffer_is_unsafe(&instr)
+    stack.iter().any(|instr| field_instruction_buffer_is_unsafe(instr))
+}
+
+/// Apply a `w:fldChar` to the nesting stack. Returns true when an unsafe instruction is found.
+fn apply_fld_char_to_instr_stack(stack: &mut Vec<String>, kind: FldCharType) -> bool {
+    match kind {
+        FldCharType::Begin => {
+            if stack.len() >= MAX_FIELD_NESTING {
+                // Fail closed: hostile nesting deeper than we track.
+                return true;
+            }
+            stack.push(String::new());
+            false
+        }
+        FldCharType::Separate => {
+            // Instruction ends; keep the field frame for the result region.
+            let unsafe_now = stack.last().is_some_and(|s| field_instruction_buffer_is_unsafe(s));
+            if let Some(top) = stack.last_mut() {
+                top.clear();
+            }
+            unsafe_now
+        }
+        FldCharType::End => {
+            let unsafe_now = stack.last().is_some_and(|s| field_instruction_buffer_is_unsafe(s));
+            if stack.len() > 1 {
+                stack.pop();
+            } else if let Some(top) = stack.last_mut() {
+                top.clear();
+            }
+            unsafe_now
+        }
+        FldCharType::Unknown => {
+            // Unrecognized fldCharType cannot be applied safely — fail closed.
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FldCharType {
+    Begin,
+    Separate,
+    End,
+    Unknown,
+}
+
+fn fld_char_type(tag: &str) -> FldCharType {
+    let raw = attr(tag, "fldCharType").or_else(|| attr(tag, "w:fldCharType")).map(|v| decode_xml_char_refs(&v)).unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "begin" => FldCharType::Begin,
+        "separate" => FldCharType::Separate,
+        "end" => FldCharType::End,
+        _ => FldCharType::Unknown,
+    }
 }
 
 fn field_instruction_buffer_is_unsafe(instr: &str) -> bool {
@@ -2683,6 +2744,40 @@ mod tests {
             "word/document.xml",
             format!(r#"<?xml version="1.0"?><w:document>{page_then_link}</w:document>"#).as_bytes(),
         );
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+    }
+
+    #[test]
+    fn nested_fld_char_does_not_discard_outer_split_opcode() {
+        // Inner begin/end between split runs must not drop the outer "LI" prefix.
+        let nested = r#"
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>LI</w:instrText>
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>PAGE</w:instrText>
+<w:fldChar w:fldCharType="end"/>
+<w:instrText>NK Excel.Sheet.8 "C:\\secret.xlsx" "Sheet1!R1C1"</w:instrText>
+<w:fldChar w:fldCharType="end"/>
+"#;
+        assert!(field_instruction_element_text_is_unsafe(nested));
+        assert!(xml_has_unsafe_external_content(&format!("<w:document>{nested}</w:document>")));
+
+        let nested_dde = r#"
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>D</w:instrText>
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>DATE</w:instrText>
+<w:fldChar w:fldCharType="separate"/>
+<w:fldChar w:fldCharType="end"/>
+<w:instrText>DE MSExcel|C:\\Book1.xlsx!R1C1</w:instrText>
+<w:fldChar w:fldCharType="end"/>
+"#;
+        assert!(field_instruction_element_text_is_unsafe(nested_dde));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{nested}</w:document>"#).as_bytes());
         let zip = finish_zip(&mut out, &mut central, 1);
         assert!(scrub_office_package(&zip).is_none());
     }
