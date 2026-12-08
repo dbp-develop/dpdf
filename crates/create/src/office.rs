@@ -780,46 +780,110 @@ fn is_zip_local_or_eocd_signature(data: &[u8]) -> bool {
 /// Cap how many ZIP entry names we inspect when sniffing nested OOXML.
 const MAX_NESTED_ZIP_NAMES: usize = 512;
 
+/// Nested PK part classification for the LibreOffice scrubber.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NestedZipOpcScan {
+    /// Central directory lists an OPC root — refuse.
+    HasOpc,
+    /// Central directory fully enumerated with no OPC roots — allow (not nested Office).
+    ProvenNonOffice,
+    /// Missing/decoy EOCD, truncated central dir, name cap, or incomplete local walk — refuse.
+    Incomplete,
+}
+
 fn looks_like_ooxml_zip_bytes(data: &[u8]) -> bool {
     if data.len() < 4 || !is_zip_local_or_eocd_signature(data) {
         return false;
     }
-    // Prefer central-directory / full ZIP parse so a large leading entry cannot hide OPC roots
-    // past a fixed byte window.
+    // Positive OPC hits from a successful inflate path still refuse immediately.
     let entries = read_zip(data);
-    let mut entry_i = 0usize;
-    for entry in &entries {
-        if entry_i >= MAX_NESTED_ZIP_NAMES {
-            // Cap hit without an OPC match — fail closed (do not treat as non-OOXML).
+    for (i, entry) in entries.iter().enumerate() {
+        if i >= MAX_NESTED_ZIP_NAMES {
             return true;
         }
         if zip_entry_name_looks_like_opc_root(&entry.name) {
             return true;
         }
-        entry_i = entry_i.saturating_add(1);
     }
     if entries.len() > MAX_NESTED_ZIP_NAMES {
         return true;
     }
-    // Also walk central-directory / local header names without relying on inflate success.
-    let names = zip_entry_names_capped(data, MAX_NESTED_ZIP_NAMES);
-    for name in &names {
-        if zip_entry_name_looks_like_opc_root(name) {
-            return true;
-        }
+    // Only "proven non-Office" may return false. Any incomplete central-directory parse
+    // (decoy EOCD, data-descriptor-only local walk, cap) fails closed as nested Office.
+    match zip_central_opc_scan(data) {
+        NestedZipOpcScan::HasOpc | NestedZipOpcScan::Incomplete => true,
+        NestedZipOpcScan::ProvenNonOffice => false,
     }
-    let declared = zip_declared_entry_count(data).unwrap_or(0);
-    // Cap hit, or EOCD reports more entries than we inspected, without OPC roots — refuse.
-    if names.len() >= MAX_NESTED_ZIP_NAMES || (declared > names.len() && declared > 0) {
-        return true;
-    }
-    // Ambiguous PK archive we could not classify as non-Office — fail closed in nested-part context.
-    entries.is_empty() && names.is_empty()
 }
 
-fn zip_declared_entry_count(bytes: &[u8]) -> Option<usize> {
-    let eocd = find_zip_eocd(bytes)?;
-    u16_from_le(bytes, eocd.saturating_add(10)).map(|n| n as usize)
+/// Fully parse the central directory. Local-header walks are never proof of non-Office.
+fn zip_central_opc_scan(bytes: &[u8]) -> NestedZipOpcScan {
+    let Some(eocd) = find_zip_eocd(bytes) else {
+        return NestedZipOpcScan::Incomplete;
+    };
+    // EOCD must account for the entire trailing comment — reject decoy signatures that leave junk.
+    let Some(comment_len) = u16_from_le(bytes, eocd.saturating_add(20)) else {
+        return NestedZipOpcScan::Incomplete;
+    };
+    let eocd_end = eocd.saturating_add(22).saturating_add(usize::from(comment_len));
+    if eocd_end != bytes.len() {
+        return NestedZipOpcScan::Incomplete;
+    }
+    let Some(total) = u16_from_le(bytes, eocd.saturating_add(10)).map(usize::from) else {
+        return NestedZipOpcScan::Incomplete;
+    };
+    let Some(central_size) = u32_from_le(bytes, eocd.saturating_add(12)).map(|n| n as usize) else {
+        return NestedZipOpcScan::Incomplete;
+    };
+    let Some(central_off) = u32_from_le(bytes, eocd.saturating_add(16)).map(|n| n as usize) else {
+        return NestedZipOpcScan::Incomplete;
+    };
+    if total == 0 || central_off >= bytes.len() {
+        return NestedZipOpcScan::Incomplete;
+    }
+    if central_off.saturating_add(central_size) > bytes.len() {
+        return NestedZipOpcScan::Incomplete;
+    }
+    if total > MAX_NESTED_ZIP_NAMES {
+        return NestedZipOpcScan::Incomplete;
+    }
+    let mut at = central_off;
+    let mut seen = 0usize;
+    for _ in 0..total {
+        if at.saturating_add(46) > bytes.len() {
+            return NestedZipOpcScan::Incomplete;
+        }
+        if bytes.get(at..at.saturating_add(4)) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            return NestedZipOpcScan::Incomplete;
+        }
+        let Some(name_len) = u16_from_le(bytes, at.saturating_add(28)).map(usize::from) else {
+            return NestedZipOpcScan::Incomplete;
+        };
+        let Some(extra_len) = u16_from_le(bytes, at.saturating_add(30)).map(usize::from) else {
+            return NestedZipOpcScan::Incomplete;
+        };
+        let Some(comment_len) = u16_from_le(bytes, at.saturating_add(32)).map(usize::from) else {
+            return NestedZipOpcScan::Incomplete;
+        };
+        let name_at = at.saturating_add(46);
+        let next = name_at.saturating_add(name_len).saturating_add(extra_len).saturating_add(comment_len);
+        if name_len > 1_024 || next > bytes.len() {
+            return NestedZipOpcScan::Incomplete;
+        }
+        let Some(name_bytes) = bytes.get(name_at..name_at.saturating_add(name_len)) else {
+            return NestedZipOpcScan::Incomplete;
+        };
+        let name = String::from_utf8_lossy(name_bytes);
+        if zip_entry_name_looks_like_opc_root(&name) {
+            return NestedZipOpcScan::HasOpc;
+        }
+        at = next;
+        seen = seen.saturating_add(1);
+    }
+    if seen != total || at != central_off.saturating_add(central_size) {
+        return NestedZipOpcScan::Incomplete;
+    }
+    NestedZipOpcScan::ProvenNonOffice
 }
 
 fn zip_entry_name_looks_like_opc_root(name: &str) -> bool {
@@ -831,89 +895,6 @@ fn zip_entry_name_looks_like_opc_root(name: &str) -> bool {
         || trim.starts_with("ppt/")
         || trim == "_rels/.rels"
         || trim.starts_with("_rels/")
-}
-
-/// Collect ZIP entry names from the central directory (preferred) or local headers.
-fn zip_entry_names_capped(bytes: &[u8], max_names: usize) -> Vec<String> {
-    if max_names == 0 {
-        return Vec::new();
-    }
-    if let Some(names) = zip_central_entry_names(bytes, max_names)
-        && !names.is_empty()
-    {
-        return names;
-    }
-    zip_local_entry_names(bytes, max_names)
-}
-
-fn zip_central_entry_names(bytes: &[u8], max_names: usize) -> Option<Vec<String>> {
-    let eocd = find_zip_eocd(bytes)?;
-    let total = u16_from_le(bytes, eocd.saturating_add(10))? as usize;
-    let central_size = u32_from_le(bytes, eocd.saturating_add(12))? as usize;
-    let central_off = u32_from_le(bytes, eocd.saturating_add(16))? as usize;
-    if total == 0 || central_off >= bytes.len() {
-        return None;
-    }
-    if central_off.saturating_add(central_size) > bytes.len() {
-        return None;
-    }
-    let mut names = Vec::new();
-    let mut at = central_off;
-    let limit = total.min(max_names);
-    for _ in 0..limit {
-        if at.saturating_add(46) > bytes.len() {
-            break;
-        }
-        if bytes.get(at..at.saturating_add(4)) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
-            break;
-        }
-        let name_len = u16_from_le(bytes, at.saturating_add(28))? as usize;
-        let extra_len = u16_from_le(bytes, at.saturating_add(30))? as usize;
-        let comment_len = u16_from_le(bytes, at.saturating_add(32))? as usize;
-        let name_at = at.saturating_add(46);
-        let next = name_at.saturating_add(name_len).saturating_add(extra_len).saturating_add(comment_len);
-        if name_len > 1_024 || next > bytes.len() {
-            break;
-        }
-        let Some(name_bytes) = bytes.get(name_at..name_at.saturating_add(name_len)) else {
-            break;
-        };
-        names.push(String::from_utf8_lossy(name_bytes).into_owned());
-        at = next;
-    }
-    Some(names)
-}
-
-fn zip_local_entry_names(bytes: &[u8], max_names: usize) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut at = 0usize;
-    while names.len() < max_names && at.saturating_add(30) <= bytes.len() {
-        if bytes.get(at..at.saturating_add(4)) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
-            break;
-        }
-        let comp = match u32_from_le(bytes, at.saturating_add(18)) {
-            Some(v) => v as usize,
-            None => break,
-        };
-        let name_len = match u16_from_le(bytes, at.saturating_add(26)) {
-            Some(v) => v as usize,
-            None => break,
-        };
-        let extra_len = match u16_from_le(bytes, at.saturating_add(28)) {
-            Some(v) => v as usize,
-            None => break,
-        };
-        let name_at = at.saturating_add(30);
-        let data_at = name_at.saturating_add(name_len).saturating_add(extra_len);
-        if name_len > 1_024 || data_at > bytes.len() {
-            break;
-        }
-        if let Some(name_bytes) = bytes.get(name_at..name_at.saturating_add(name_len)) {
-            names.push(String::from_utf8_lossy(name_bytes).into_owned());
-        }
-        at = data_at.saturating_add(comp);
-    }
-    names
 }
 
 fn find_zip_eocd(bytes: &[u8]) -> Option<usize> {
@@ -2858,6 +2839,77 @@ mod tests {
         store_entry(&mut outer, &mut outer_central, "word/afchunk_hidden", &zip);
         let outer_zip = finish_zip(&mut outer, &mut outer_central, 2);
         assert!(scrub_office_package(&outer_zip).is_none());
+    }
+
+    fn push_zip_local(out: &mut Vec<u8>, name: &str, data: &[u8], data_descriptor: bool) {
+        let crc = crc32(data);
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend(20u16.to_le_bytes());
+        let flags: u16 = if data_descriptor { 1 << 3 } else { 0 };
+        out.extend(flags.to_le_bytes());
+        out.extend(0u16.to_le_bytes()); // store
+        out.extend([0, 0, 0x21, 0]);
+        if data_descriptor {
+            out.extend(0u32.to_le_bytes()); // crc
+            out.extend(0u32.to_le_bytes()); // comp
+            out.extend(0u32.to_le_bytes()); // uncomp
+        } else {
+            out.extend(crc.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+        }
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(data);
+        if data_descriptor {
+            out.extend(0x0807_4b50u32.to_le_bytes());
+            out.extend(crc.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn ooxml_zip_sniff_fails_closed_on_decoy_eocd_and_data_descriptor() {
+        // Leading data-descriptor entry + later OPC locals, without a reliable central directory.
+        let mut zip = Vec::new();
+        push_zip_local(&mut zip, "pad.bin", b"benign-payload", true);
+        push_zip_local(
+            &mut zip,
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+            false,
+        );
+        push_zip_local(&mut zip, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#, false);
+        // Decoy EOCD: signature present but comment_len leaves trailing junk → incomplete.
+        zip.extend(0x0605_4b50u32.to_le_bytes());
+        zip.extend(0u16.to_le_bytes()); // disk
+        zip.extend(0u16.to_le_bytes()); // start disk
+        zip.extend(1u16.to_le_bytes()); // entries on disk
+        zip.extend(1u16.to_le_bytes()); // total entries
+        zip.extend(0u32.to_le_bytes()); // central size
+        zip.extend(0u32.to_le_bytes()); // central offset
+        zip.extend(0u16.to_le_bytes()); // comment len
+        zip.push(0xEE); // trailing junk so EOCD does not consume the file
+
+        assert_eq!(zip_central_opc_scan(&zip), NestedZipOpcScan::Incomplete);
+        assert!(looks_like_ooxml_zip_bytes(&zip));
+        assert!(part_looks_like_nested_office_package("word/afchunk_ambiguous", &zip));
+
+        let mut outer = Vec::new();
+        let mut outer_central = Vec::new();
+        store_entry(&mut outer, &mut outer_central, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        store_entry(&mut outer, &mut outer_central, "word/afchunk_ambiguous", &zip);
+        let outer_zip = finish_zip(&mut outer, &mut outer_central, 2);
+        assert!(scrub_office_package(&outer_zip).is_none());
+
+        // Missing EOCD entirely is also incomplete / refuse.
+        let mut no_eocd = Vec::new();
+        push_zip_local(&mut no_eocd, "pad.bin", b"x", true);
+        push_zip_local(&mut no_eocd, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#, false);
+        assert_eq!(zip_central_opc_scan(&no_eocd), NestedZipOpcScan::Incomplete);
+        assert!(looks_like_ooxml_zip_bytes(&no_eocd));
     }
 
     #[test]
