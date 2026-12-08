@@ -1359,6 +1359,17 @@ impl Automation {
                 })?;
                 (format!("{title}.pdf"), bytes)
             }
+            "office" => {
+                let path = self.resolve(a.str("path").map_err(|_| ToolError::InvalidArgs("office needs `path`".into()))?, false)?;
+                let bytes = std::fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "document.docx".into());
+                let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
+                let pdf = self.session.create_from_office(&name, &bytes).map_err(|e| match e {
+                    pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Invalid(m)) => ToolError::InvalidArgs(m),
+                    e => failed(e),
+                })?;
+                (format!("{title}.pdf"), pdf)
+            }
             other => return Err(ToolError::InvalidArgs(format!("unknown source {other:?}"))),
         };
         let name = a.opt_str("name")?.map(str::to_owned).unwrap_or(name);

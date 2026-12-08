@@ -28,6 +28,9 @@ pub struct Block {
     pub color: [f64; 3],
     /// Counterclockwise baseline angle in user space (degrees).
     pub rotation: f64,
+    /// PDF `/BaseFont` family hint for Word (`w:rFonts`), empty when unknown. Subset prefixes
+    /// (`ABCDEF+`) and style suffixes (`-Bold`, `,Italic`) are stripped by the engine.
+    pub font: String,
 }
 
 /// An image of a page.
@@ -459,7 +462,7 @@ pub(crate) fn hex(c: [f64; 3]) -> Option<String> {
 }
 
 /// A formatted text run (shared by paragraphs and table cells).
-fn run_xml(text: &str, size: f64, bold: bool, italic: bool, color: [f64; 3]) -> String {
+fn run_xml(text: &str, size: f64, bold: bool, italic: bool, color: [f64; 3], font: &str) -> String {
     let mut rpr = String::new();
     if bold {
         rpr.push_str("<w:b/>");
@@ -472,7 +475,19 @@ fn run_xml(text: &str, size: f64, bold: bool, italic: bool, color: [f64; 3]) -> 
     }
     let half_points = if size.is_finite() { (size * 2.0).round().clamp(2.0, 3276.0) as i64 } else { 24 };
     rpr.push_str(&format!("<w:sz w:val=\"{half_points}\"/>"));
+    if let Some(face) = word_font(font) {
+        rpr.push_str(&format!("<w:rFonts w:ascii=\"{face}\" w:hAnsi=\"{face}\" w:cs=\"{face}\"/>"));
+    }
     format!("<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", esc(text))
+}
+
+/// A Word-safe face name from a PDF `/BaseFont`, or `None` when empty or unsafe for XML.
+fn word_font(font: &str) -> Option<String> {
+    let face = font.trim();
+    if face.is_empty() || face.len() > 64 || !face.chars().all(|c| !c.is_control() && c != '<' && c != '>' && c != '"' && c != '&') {
+        return None;
+    }
+    Some(esc(face))
 }
 
 /// One Word table: explicit absent borders (alignment alone cannot prove PDF rules), a grid sized
@@ -497,7 +512,7 @@ fn docx_table(t: &Table) -> String {
             let w: i64 = widths.iter().take(c.span.min(widths.len())).sum();
             s.push_str(&format!(
                 "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span}</w:tcPr><w:p>{}</w:p></w:tc>",
-                run_xml(&c.text, c.size, c.bold, c.italic, c.color)
+                run_xml(&c.text, c.size, c.bold, c.italic, c.color, "")
             ));
         }
         // Pad the grid so every row covers all columns (Word rejects short rows).
@@ -511,12 +526,16 @@ fn docx_table(t: &Table) -> String {
     s
 }
 
-/// Pages with rotated text, or text that actually overlaps an image or an oversized
-/// (watermark-like) text block, cannot be put in paragraph flow without changing their layout.
-/// Keep those pages as editable, absolutely positioned text boxes. Every other page, including
-/// one with a logo or a big title that sits clear of the text, flows as paragraphs and tables.
+/// Pages with rotated text, multi-column bodies, or text that actually overlaps an image or an
+/// oversized (watermark-like) text block, cannot be put in paragraph flow without changing their
+/// layout. Keep those pages as editable, absolutely positioned text boxes. Every other page,
+/// including one with a logo or a big title that sits clear of the text, flows as paragraphs and
+/// tables.
 fn positioned(page: &Page) -> bool {
     if page.blocks.iter().any(|b| b.rotation.abs() > 0.1) {
+        return true;
+    }
+    if multi_column(page) {
         return true;
     }
     let body = body_size(std::slice::from_ref(page)).max(1.0);
@@ -540,6 +559,34 @@ fn positioned(page: &Page) -> bool {
         }
     }
     false
+}
+
+/// Two or more tall body-text columns whose left edges are far apart (newspaper / brochure layout).
+/// Short cell-like blocks (invoice grids) and single-column pages stay in flow so table detection
+/// can still run.
+fn multi_column(page: &Page) -> bool {
+    let body = body_size(std::slice::from_ref(page)).max(1.0);
+    // Tall paragraphs only: short blocks are table cells, not newspaper columns.
+    let paras: Vec<&Block> =
+        page.blocks.iter().filter(|b| b.size < 1.6 * body && (b.rect[3] - b.rect[1]) > b.size * 5.0 && b.rect[0].is_finite()).collect();
+    if paras.len() < 4 {
+        return false;
+    }
+    let mut lefts: Vec<f64> = paras.iter().map(|b| (b.rect[0] / 12.0).round() * 12.0).collect();
+    lefts.sort_by(|a, b| a.total_cmp(b));
+    lefts.dedup();
+    if lefts.len() < 2 {
+        return false;
+    }
+    let mut counts = vec![0usize; lefts.len()];
+    for b in &paras {
+        let x = (b.rect[0] / 12.0).round() * 12.0;
+        if let Some(i) = lefts.iter().position(|&l| (l - x).abs() < 0.5) {
+            counts[i] = counts[i].saturating_add(1);
+        }
+    }
+    let strong: Vec<f64> = lefts.iter().copied().zip(counts.iter().copied()).filter(|&(_, n)| n >= 2).map(|(x, _)| x).collect();
+    strong.windows(2).any(|w| w[1] - w[0] >= 96.0)
 }
 
 /// Whether two [x0, y0, x1, y1] boxes share more than a hairline (0.5 pt each way); boxes that
@@ -613,7 +660,7 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
         );
         s.push_str(&format!(
             "<w:r><w:pict><v:rect id=\"Text{}\" style=\"{style}\" filled=\"f\" stroked=\"f\"><v:textbox inset=\"0,0,0,0\" style=\"mso-fit-shape-to-text:t\"><w:txbxContent><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr>{}</w:p></w:txbxContent></v:textbox><w10:wrap type=\"none\"/></v:rect></w:pict></w:r>",
-            shape_id, run_xml(&b.text, b.size, b.bold, b.italic, b.color)
+            shape_id, run_xml(&b.text, b.size, b.bold, b.italic, b.color, &b.font)
         ));
     }
     for im in &page.images {
@@ -669,7 +716,7 @@ pub fn docx(pages: &[Page], title: &str) -> Vec<u8> {
     let mut media: Vec<(String, &Image)> = Vec::new();
     // Word needs a paragraph between adjacent tables and after the last one in the body.
     let mut after_table = false;
-    let run = |b: &Block| run_xml(&b.text, b.size, b.bold, b.italic, b.color);
+    let run = |b: &Block| run_xml(&b.text, b.size, b.bold, b.italic, b.color, &b.font);
     let mut shape_id = 0usize;
     for (page_index, page) in pages.iter().enumerate() {
         let (pw, _) = word_page_size(page);
@@ -895,6 +942,7 @@ mod tests {
             italic: false,
             color: [0.0; 3],
             rotation: 0.0,
+            font: String::new(),
         };
         Page {
             width: 612.0,
@@ -976,6 +1024,7 @@ mod tests {
             italic: false,
             color: [0.8; 3],
             rotation: 0.0,
+            font: String::new(),
         });
         p.images = page().images;
         let xml = part(&docx(&[p], "Invoice"), "word/document.xml");
@@ -1038,6 +1087,7 @@ mod tests {
             italic: false,
             color: [0.0; 3],
             rotation: 0.0,
+            font: String::new(),
         });
         let xml = part(&docx(&[p.clone()], "Receipt\u{1}"), "word/document.xml");
         assert!(xml.contains(">Total 4.50\tGBP</w:t>"), "{xml}");
@@ -1091,6 +1141,7 @@ mod tests {
             italic: true,
             color: [0.0; 3],
             rotation: 0.0,
+            font: String::new(),
         });
         let r = rtf(&[p]);
         assert!(r.starts_with("{\\rtf1") && r.ends_with('}'));
@@ -1108,6 +1159,7 @@ mod tests {
             italic: false,
             color: [0.0; 3],
             rotation: 0.0,
+            font: String::new(),
         };
         Page {
             width: 612.0,
@@ -1131,6 +1183,7 @@ mod tests {
                     italic: false,
                     color: [0.0; 3],
                     rotation: 0.0,
+                    font: String::new(),
                 },
             ],
             images: Vec::new(),
@@ -1182,7 +1235,16 @@ mod tests {
             .map(|i| {
                 let (row, col) = (i / 2, i / 2 + i % 2);
                 let (x, y) = (10.0 + col as f64 * 20.0, 10_000.0 - row as f64 * 14.0);
-                Block { text: "x".into(), rect: [x, y, x + 8.0, y + 12.0], size: 11.0, bold: false, italic: false, color: [0.0; 3], rotation: 0.0 }
+                Block {
+                    text: "x".into(),
+                    rect: [x, y, x + 8.0, y + 12.0],
+                    size: 11.0,
+                    bold: false,
+                    italic: false,
+                    color: [0.0; 3],
+                    rotation: 0.0,
+                    font: String::new(),
+                }
             })
             .collect();
         let started = std::time::Instant::now();
@@ -1209,6 +1271,7 @@ mod tests {
                             italic: false,
                             color: [0.0; 3],
                             rotation: 0.0,
+                            font: String::new(),
                         }
                     })
                 })
@@ -1222,7 +1285,7 @@ mod tests {
     }
 
     fn block(t: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> Block {
-        Block { text: t.into(), rect: [x0, y0, x1, y1], size: 12.0, bold: false, italic: false, color: [0.0; 3], rotation: 0.0 }
+        Block { text: t.into(), rect: [x0, y0, x1, y1], size: 12.0, bold: false, italic: false, color: [0.0; 3], rotation: 0.0, font: String::new() }
     }
 
     /// #2806: a sentence whose link is set in another colour or font runs on as separate blocks
@@ -1291,6 +1354,41 @@ mod tests {
     }
 
     #[test]
+    fn word_keeps_pdf_font_family_hints() {
+        let mut p = page();
+        p.blocks[1].font = "TimesNewRoman".into();
+        let xml = part(&docx(&[p], "Fonts"), "word/document.xml");
+        assert!(xml.contains("<w:rFonts w:ascii=\"TimesNewRoman\" w:hAnsi=\"TimesNewRoman\" w:cs=\"TimesNewRoman\"/>"), "{xml}");
+    }
+
+    #[test]
+    fn word_positions_tall_multi_column_pages() {
+        let para = |t: &str, x: f64, y: f64| Block {
+            text: t.into(),
+            rect: [x, y, x + 200.0, y + 90.0],
+            size: 11.0,
+            bold: false,
+            italic: false,
+            color: [0.0; 3],
+            rotation: 0.0,
+            font: String::new(),
+        };
+        let p = Page {
+            width: 612.0,
+            height: 792.0,
+            blocks: vec![
+                para("Left column text of the page, long enough to be a flowing paragraph.", 72.0, 500.0),
+                para("Right column text of the page, long enough to be a flowing paragraph.", 320.0, 500.0),
+                para("Second left block, still a tall flowing paragraph rather than a cell.", 72.0, 400.0),
+                para("Second right block, still a tall flowing paragraph rather than a cell.", 320.0, 400.0),
+            ],
+            images: Vec::new(),
+        };
+        let xml = part(&docx(&[p], "Columns"), "word/document.xml");
+        assert!(xml.contains("position:absolute"), "multi-column body keeps positions: {xml}");
+    }
+
+    #[test]
     fn two_column_body_text_is_not_mistaken_for_a_table() {
         let para = |t: &str, x: f64, y: f64| Block {
             text: t.into(),
@@ -1300,6 +1398,7 @@ mod tests {
             italic: false,
             color: [0.0; 3],
             rotation: 0.0,
+            font: String::new(),
         };
         let p = Page {
             width: 612.0,

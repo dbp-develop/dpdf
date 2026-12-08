@@ -3261,6 +3261,83 @@ fn creating_from_text_refuses_what_the_font_cannot_draw() {
 }
 
 #[test]
+fn creating_from_office_docx_through_tools() {
+    let dir = workdir("create-office");
+    // Minimal Word package: heading, paragraph, table.
+    let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Office Title</w:t></w:r></w:p>
+<w:p><w:r><w:t>Hello from a Word file</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+<w:sectPr/></w:body></w:document>"#;
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    fn store(out: &mut Vec<u8>, central: &mut Vec<u8>, name: &str, data: &[u8]) {
+        let mut c = 0xFFFF_FFFFu32;
+        for b in data {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        let crc = c ^ 0xFFFF_FFFF;
+        let offset = out.len() as u32;
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend([20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]);
+        out.extend(crc.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(data);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend([20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]);
+        central.extend(crc.to_le_bytes());
+        central.extend((data.len() as u32).to_le_bytes());
+        central.extend((data.len() as u32).to_le_bytes());
+        central.extend((name.len() as u16).to_le_bytes());
+        central.extend([0u8; 12]);
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    store(&mut out, &mut central, "[Content_Types].xml", content_types.as_bytes());
+    store(&mut out, &mut central, "_rels/.rels", rels.as_bytes());
+    store(&mut out, &mut central, "word/document.xml", document_xml.as_bytes());
+    let start = out.len() as u32;
+    let size = central.len() as u32;
+    out.append(&mut central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(3u16.to_le_bytes());
+    out.extend(3u16.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    std::fs::write(dir.join("letter.docx"), &out).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "office", "path": "letter.docx" }))["doc"].as_u64().unwrap();
+    let text = page_text(&mut a, doc).join("\n");
+    assert!(text.contains("Office Title"), "{text}");
+    assert!(text.contains("Hello from a Word file"), "{text}");
+    assert!(text.contains("Cell"), "{text}");
+    // Broken Office input is refused clearly.
+    std::fs::write(dir.join("bad.docx"), b"PK\x03\x04").unwrap();
+    let err = a.call("doc_create", &json!({ "from": "office", "path": "bad.docx" })).unwrap_err();
+    assert!(matches!(&err, ToolError::InvalidArgs(m) if m.contains("not a valid Word")), "{err}");
+}
+
+#[test]
 fn creating_from_multiple_files_through_tools() {
     let dir = workdir("create-multiple");
     let mut png = Vec::new();
@@ -3293,7 +3370,7 @@ fn creating_from_multiple_files_through_tools() {
     assert!(dir.join("all.pdf").is_file());
     // A file that can't be converted fails the whole combine, naming it.
     let err = a.call("doc_create_multiple", &json!({ "paths": ["a.pdf", "report.docx"] })).unwrap_err();
-    assert!(matches!(&err, ToolError::Failed(m) if m.contains("report.docx") && m.contains("can't be converted")), "{err}");
+    assert!(matches!(&err, ToolError::Failed(m) if m.contains("report.docx") && m.contains("not a valid Word")), "{err}");
     assert!(matches!(a.call("doc_create_multiple", &json!({ "paths": [] })), Err(ToolError::InvalidArgs(_))));
     assert!(matches!(a.call("doc_create_multiple", &json!({ "paths": ["a.pdf"], "mode": "zip" })), Err(ToolError::InvalidArgs(_))));
     assert!(matches!(a.call("doc_create_multiple", &json!({ "paths": ["a.pdf"], "mode": "separate" })), Err(ToolError::InvalidArgs(_))));
@@ -3306,7 +3383,7 @@ fn creating_from_multiple_files_through_tools() {
     let made = ok(&mut a, "doc_create_multiple", args);
     let files = made["files"].as_array().unwrap();
     assert!(files[0]["output"].as_str().unwrap().ends_with("notes (2).pdf"), "{files:?}");
-    assert!(files[1]["error"].as_str().unwrap().contains("can't be converted"));
+    assert!(files[1]["error"].as_str().unwrap().contains("not a valid Word"), "{files:?}");
     assert_eq!(files[2]["skipped"], "already a PDF");
     assert!(files[3]["output"].as_str().unwrap().ends_with("scan.pdf"));
     assert!(files[4]["error"].is_string());
