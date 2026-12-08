@@ -245,7 +245,7 @@ fn prepare_libreoffice_profile(profile: &Path) -> Result<(), CreateError> {
 <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
-<item oor:path="/org.openoffice.Office.Common/Security/Net"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
 <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
 <item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
 </oor:items>
@@ -375,14 +375,22 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut cleaned = Vec::with_capacity(entries.len());
     for entry in entries {
         let name_lower = entry.name.to_ascii_lowercase();
+        // Nested OLE/ActiveX/VBA/HTML/MHT/SVG parts cannot be scrubbed safely — refuse soffice.
+        if part_is_unsafe_for_sidecar(&name_lower) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&entry.data);
+        if name_lower.ends_with(".xml") && xml_has_external_formula(&text) {
+            return None;
+        }
         let data = if name_lower.ends_with(".rels") {
-            scrub_rels_xml(&String::from_utf8_lossy(&entry.data)).into_bytes()
+            scrub_rels_xml(&text).into_bytes()
         } else if name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml") {
-            scrub_xml_external_urls(&String::from_utf8_lossy(&entry.data)).into_bytes()
+            scrub_xml_external_urls(&text).into_bytes()
         } else {
             entry.data
         };
-        // Fail closed: refuse the LibreOffice path if a residual escape survives scrubbing.
+        // Fail closed: residual external attrs after scrubbing.
         if (name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml"))
             && package_text_still_dangerous(&String::from_utf8_lossy(&data))
         {
@@ -393,46 +401,133 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(write_zip_store(&cleaned))
 }
 
-/// True when scrubbed XML/rels still look able to reach outside the package.
+fn part_is_unsafe_for_sidecar(name_lower: &str) -> bool {
+    name_lower.contains("/embeddings/")
+        || name_lower.contains("/activex/")
+        || name_lower.ends_with("vbaproject.bin")
+        || name_lower.ends_with(".html")
+        || name_lower.ends_with(".htm")
+        || name_lower.ends_with(".mht")
+        || name_lower.ends_with(".mhtml")
+        || name_lower.ends_with(".svg")
+}
+
+fn xml_has_external_formula(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("WEBSERVICE") || upper.contains("DDE(") || upper.contains("|DDE") || upper.contains("DDEAUTO")
+}
+
+/// True when scrubbed XML still has external link attributes inside tags.
 fn package_text_still_dangerous(text: &str) -> bool {
-    let decoded = decode_xml_char_refs(text);
-    let lower = decoded.to_ascii_lowercase();
-    if lower.contains("file:") || lower.contains("smb:") || lower.contains("targetmode=\"external\"") || lower.contains("targetmode='external'") {
+    for_each_start_tag(text, |tag| {
+        if relationship_element_still_external(tag) {
+            return true;
+        }
+        let mut rest = tag;
+        while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
+            let name = attr_name_before(rest, eq_at).to_ascii_lowercase();
+            let after_eq = rest.get(eq_at..).unwrap_or_default();
+            let value_start = after_eq.find(quote).map(|i| i + 1).unwrap_or(1);
+            let body = after_eq.get(value_start..).unwrap_or_default();
+            let Some(end) = body.find(quote) else {
+                return true;
+            };
+            let value = decode_xml_char_refs(body.get(..end).unwrap_or_default());
+            if attr_value_is_dangerous(&name, &value) {
+                return true;
+            }
+            rest = body.get(end + 1..).unwrap_or_default();
+        }
+        false
+    })
+}
+
+fn relationship_element_still_external(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    if !(lower.contains("<relationship") || lower.contains(":relationship")) {
+        return false;
+    }
+    if let Some(mode) = attr(tag, "TargetMode")
+        && decode_xml_char_refs(&mode).eq_ignore_ascii_case("External")
+    {
         return true;
     }
-    // Absolute / parent-escape / scheme href-like values that escaped the attribute scrubber.
-    let mut rest = decoded.as_str();
-    while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
-        let name = attr_name_before(rest, eq_at).to_ascii_lowercase();
-        let after_eq = rest.get(eq_at..).unwrap_or_default();
-        let value_start = after_eq.find(quote).map(|i| i + 1).unwrap_or(1);
-        let body = after_eq.get(value_start..).unwrap_or_default();
-        let Some(end) = body.find(quote) else {
-            return true;
-        };
-        let value = decode_xml_char_refs(body.get(..end).unwrap_or_default());
-        if is_linkish_attr(&name) && (filesystem_url(&value) || target_is_external(&value) || http_url(&value)) {
-            return true;
-        }
-        if !is_xmlns_attr(&name) && filesystem_url(&value) {
-            return true;
-        }
-        rest = body.get(end + 1..).unwrap_or_default();
+    if let Some(target) = attr(tag, "Target") {
+        return target_is_external(&decode_xml_char_refs(&target));
     }
     false
 }
 
+fn attr_value_is_dangerous(name: &str, value: &str) -> bool {
+    if is_preserved_attr(name) {
+        return false;
+    }
+    if name == "targetmode" {
+        return value.eq_ignore_ascii_case("External");
+    }
+    // Relationship Target allows package-relative `../`; document href/src do not.
+    if name == "target" || name.ends_with(":target") {
+        return target_is_external(value);
+    }
+    if is_linkish_attr(name) {
+        return href_is_external(value);
+    }
+    // Non-link attrs: only scheme/UNC/drive filesystem URLs (not OPC PartName paths).
+    filesystem_scheme_or_drive(value)
+}
+
 fn is_linkish_attr(name: &str) -> bool {
-    name == "href" || name == "target" || name.ends_with(":href") || name.ends_with(":target") || name == "src" || name.ends_with(":src")
+    name == "href" || name.ends_with(":href") || name == "src" || name.ends_with(":src")
 }
 
 fn is_xmlns_attr(name: &str) -> bool {
     name == "xmlns" || name.starts_with("xmlns:")
 }
 
+fn is_preserved_attr(name: &str) -> bool {
+    is_xmlns_attr(name) || name == "partname" || name == "contenttype" || name == "extension"
+}
+
 fn http_url(value: &str) -> bool {
     let lower = value.trim().to_ascii_lowercase();
     lower.starts_with("http:") || lower.starts_with("https:")
+}
+
+/// Walk start tags only (skip text, comments, PIs, end tags). Returns true if `f` ever returns true.
+fn for_each_start_tag(xml: &str, mut f: impl FnMut(&str) -> bool) -> bool {
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        let after = rest.get(lt..).unwrap_or_default();
+        if after.starts_with("<!--") {
+            let end = after.find("-->").map(|i| i + 3).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<?") {
+            let end = after.find("?>").map(|i| i + 2).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            let end = after.find("]]>").map(|i| i + 3).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("</") {
+            let end = after.find('>').map(|i| i + 1).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        let Some(end) = end_of_start_tag(after) else {
+            break;
+        };
+        let tag = after.get(..end).unwrap_or_default();
+        if f(tag) {
+            return true;
+        }
+        rest = after.get(end..).unwrap_or_default();
+    }
+    false
 }
 
 fn scrub_rels_xml(xml: &str) -> String {
@@ -587,8 +682,9 @@ fn end_of_start_tag(from: &str) -> Option<usize> {
 }
 
 fn relationship_is_external(elem: &str) -> bool {
-    let lower = elem.to_ascii_lowercase();
-    if lower.contains("targetmode=\"external\"") || lower.contains("targetmode='external'") {
+    if let Some(mode) = attr(elem, "TargetMode")
+        && decode_xml_char_refs(&mode).eq_ignore_ascii_case("External")
+    {
         return true;
     }
     let Some(target) = attr(elem, "Target") else {
@@ -597,14 +693,43 @@ fn relationship_is_external(elem: &str) -> bool {
     target_is_external(&decode_xml_char_refs(&target))
 }
 
+/// External Target for `.rels`: URL schemes / UNC / drive letters, or absolute paths that are not OPC parts.
+/// Package-relative `../` and OPC root paths like `/ppt/slides/slide1.xml` are kept.
 fn target_is_external(target: &str) -> bool {
     let t = target.trim();
     if t.is_empty() {
         return false;
     }
     let lower = t.to_ascii_lowercase();
-    if lower.contains("://")
-        || lower.starts_with("file:")
+    if filesystem_scheme_or_drive(&lower) || http_url(&lower) || lower.contains("://") {
+        return true;
+    }
+    if lower.starts_with('/') && !is_opc_package_path(&lower) {
+        return true;
+    }
+    false
+}
+
+/// `href`/`src` external check: schemes, UNC, drive, non-OPC absolute paths, or `..` segments.
+fn href_is_external(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if http_url(&lower) || filesystem_scheme_or_drive(&lower) {
+        return true;
+    }
+    if lower.starts_with('/') && !is_opc_package_path(&lower) {
+        return true;
+    }
+    // Parent segments in document hrefs are not reliable package refs — fail closed.
+    lower.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn filesystem_scheme_or_drive(lower: &str) -> bool {
+    let lower = lower.trim();
+    // Do not treat generic `http(s)://` here — OOXML `Type` / `ContentType` / `xmlns` use those.
+    if lower.starts_with("file:")
         || lower.starts_with("smb:")
         || lower.starts_with("ftp:")
         || lower.starts_with("mailto:")
@@ -613,34 +738,104 @@ fn target_is_external(target: &str) -> bool {
     {
         return true;
     }
-    path_escapes_package(&lower)
+    let bytes = lower.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-/// Absolute paths, drive letters, UNC, or any `..` segment (fail closed on package escapes).
-fn path_escapes_package(lower: &str) -> bool {
-    if lower.starts_with('/') || lower.starts_with("\\\\") {
-        return true;
+/// OPC part names (`/word/...`, `/ppt/...`) — legal leading `/`, not host filesystem paths.
+fn is_opc_package_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    if !lower.starts_with('/') || lower.contains("://") {
+        return false;
     }
-    let bytes = lower.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
-        return true;
+    if lower.split('/').any(|seg| seg == "..") {
+        return false;
     }
-    lower.split(['/', '\\']).any(|seg| seg == "..")
+    let first = lower.trim_start_matches('/').split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "word"
+            | "ppt"
+            | "xl"
+            | "docprops"
+            | "_rels"
+            | "customxml"
+            | "theme"
+            | "media"
+            | "embeddings"
+            | "drawings"
+            | "slidelayouts"
+            | "slidemasters"
+            | "notemasters"
+            | "noteslides"
+            | "handoutmasters"
+            | "charts"
+            | "diagrams"
+            | "glossaries"
+            | "tags"
+            | "people"
+            | "comments"
+            | "threadedcomments"
+            | "webextensions"
+            | "ctrlprops"
+            | "printersettings"
+            | "jsa"
+    )
 }
 
 fn scrub_xml_external_urls(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(rest.get(..lt).unwrap_or_default());
+        let after = rest.get(lt..).unwrap_or_default();
+        if after.starts_with("<!--") {
+            let end = after.find("-->").map(|i| i + 3).unwrap_or(after.len());
+            out.push_str(after.get(..end).unwrap_or_default());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<?") {
+            let end = after.find("?>").map(|i| i + 2).unwrap_or(after.len());
+            out.push_str(after.get(..end).unwrap_or_default());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            let end = after.find("]]>").map(|i| i + 3).unwrap_or(after.len());
+            out.push_str(after.get(..end).unwrap_or_default());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("</") {
+            let end = after.find('>').map(|i| i + 1).unwrap_or(after.len());
+            out.push_str(after.get(..end).unwrap_or_default());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        let Some(end) = end_of_start_tag(after) else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = after.get(..end).unwrap_or_default();
+        out.push_str(&scrub_attrs_in_start_tag(tag));
+        rest = after.get(end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_attrs_in_start_tag(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let mut rest = tag;
     while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
         let name = attr_name_before(rest, eq_at);
         let after = rest.get(eq_at..).unwrap_or_default();
-        // `eq_at` points at `=`; skip `=` and optional whitespace already consumed by finder → value quote.
         let Some(qpos) = after.find(quote) else {
             out.push_str(rest);
             return out;
         };
-        let value_start = qpos.saturating_add(1);
-        let body = after.get(value_start..).unwrap_or_default();
+        let body = after.get(qpos + 1..).unwrap_or_default();
         let Some(end) = body.find(quote) else {
             out.push_str(rest);
             return out;
@@ -649,14 +844,7 @@ fn scrub_xml_external_urls(xml: &str) -> String {
         let decoded = decode_xml_char_refs(raw_value);
         out.push_str(rest.get(..eq_at.saturating_add(qpos).saturating_add(1)).unwrap_or_default());
         let name_l = name.to_ascii_lowercase();
-        let drop = if is_xmlns_attr(&name_l) {
-            false
-        } else if is_linkish_attr(&name_l) {
-            filesystem_url(&decoded) || target_is_external(&decoded) || http_url(&decoded)
-        } else {
-            filesystem_url(&decoded)
-        };
-        if !drop {
+        if !attr_value_is_dangerous(&name_l, &decoded) {
             out.push_str(raw_value);
         }
         out.push(quote);
@@ -666,8 +854,7 @@ fn scrub_xml_external_urls(xml: &str) -> String {
     out
 }
 
-/// Next `=` that begins a quoted attribute value, allowing whitespace around `=`.
-/// Returns `(index_of_equals, quote_char)`.
+/// Next `=` that begins a quoted attribute value inside a start tag fragment.
 fn find_next_attr_assignment(rest: &str) -> Option<(usize, char)> {
     let mut i = 0usize;
     while i < rest.len() {
@@ -675,11 +862,8 @@ fn find_next_attr_assignment(rest: &str) -> Option<(usize, char)> {
         let eq_at = i.saturating_add(eq_rel);
         let after = rest.get(eq_at + 1..).unwrap_or_default().trim_start();
         let quote = after.chars().next()?;
-        if quote == '"' || quote == '\'' {
-            // Ensure this looks like an attribute (name chars before optional whitespace before `=`).
-            if !attr_name_before(rest, eq_at).is_empty() {
-                return Some((eq_at, quote));
-            }
+        if (quote == '"' || quote == '\'') && !attr_name_before(rest, eq_at).is_empty() {
+            return Some((eq_at, quote));
         }
         i = eq_at.saturating_add(1);
     }
@@ -734,15 +918,6 @@ fn decode_one_entity(entity: &str) -> Option<char> {
         }
         _ => None,
     }
-}
-
-/// Filesystem / package-escape targets (aligned with [`target_is_external`] path rules).
-fn filesystem_url(value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
-    if lower.starts_with("file:") || lower.starts_with("smb:") || lower.starts_with("ftp:") {
-        return true;
-    }
-    path_escapes_package(&lower) || lower.starts_with("//")
 }
 
 fn write_zip_store(entries: &[Entry]) -> Vec<u8> {
@@ -1425,29 +1600,12 @@ mod tests {
     }
 
     #[test]
-    fn scrub_fails_closed_when_external_target_cannot_be_stripped() {
-        // A non-element `file:` residue after a malformed Relationship keeps the package unsafe.
-        let rels = r#"<?xml version="1.0"?>
-<Relationships>
-file:///etc/passwd
-<Relationship Id="rId1" Type="http://example/rel" Target="media/a.png"/>
-</Relationships>"#;
-        let scrubbed = scrub_rels_xml(rels);
-        assert!(package_text_still_dangerous(&scrubbed), "{scrubbed}");
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        store_entry(&mut out, &mut central, "word/_rels/document.xml.rels", scrubbed.as_bytes());
-        let start = out.len() as u32;
-        let size = central.len() as u32;
-        out.append(&mut central);
-        out.extend(0x0605_4b50u32.to_le_bytes());
-        out.extend([0u8; 4]);
-        out.extend(1u16.to_le_bytes());
-        out.extend(1u16.to_le_bytes());
-        out.extend(size.to_le_bytes());
-        out.extend(start.to_le_bytes());
-        out.extend(0u16.to_le_bytes());
-        assert!(scrub_office_package(&out).is_none(), "must skip LibreOffice when scrub cannot guarantee safety");
+    fn body_text_mentioning_file_is_not_treated_as_dangerous() {
+        // Fail-closed checks are attribute-scoped; prose like "see file: notes" must not reject.
+        let xml = r#"<w:t>Please open the profile: settings and the file: notes.docx</w:t>"#;
+        assert!(!package_text_still_dangerous(xml), "{xml}");
+        let with_entity = r#"<w:t>He said &quot;file:///etc/passwd&quot; as a joke</w:t>"#;
+        assert!(!package_text_still_dangerous(with_entity), "{with_entity}");
     }
 
     #[test]
@@ -1496,19 +1654,114 @@ file:///etc/passwd
     }
 
     #[test]
-    fn target_is_external_detects_schemes_and_absolute_paths() {
+    fn target_is_external_detects_schemes_and_host_paths_not_opc() {
         assert!(target_is_external("file:///etc/passwd"));
         assert!(target_is_external("https://evil.example/x"));
         assert!(target_is_external(r"C:\Windows\system32\cmd.exe"));
         assert!(target_is_external("/etc/passwd"));
         assert!(target_is_external(r"\\server\share\file"));
-        assert!(target_is_external("../embeddings/oleObject1.bin"));
-        assert!(target_is_external("foo/../../etc/passwd"));
+        // Package-relative targets (including .. and OPC root paths) are kept.
+        assert!(!target_is_external("../slideLayouts/slideLayout1.xml"));
+        assert!(!target_is_external("/ppt/slides/slide1.xml"));
+        assert!(!target_is_external("/word/media/image1.png"));
         assert!(!target_is_external("media/image1.png"));
-        assert!(filesystem_url("/etc/passwd"));
-        assert!(filesystem_url("../escape.bin"));
-        assert!(filesystem_url("file:///tmp/x"));
-        assert!(!filesystem_url("Pictures/image.png"));
+        assert!(href_is_external("/etc/passwd"));
+        assert!(href_is_external("../escape.bin"));
+        assert!(href_is_external("https://evil.example/x"));
+        assert!(!href_is_external("Pictures/image.png"));
+        assert!(filesystem_scheme_or_drive("file:///tmp/x"));
+        assert!(filesystem_scheme_or_drive(r"c:\tmp\x"));
+        assert!(!filesystem_scheme_or_drive("/word/document.xml"));
+        assert!(!filesystem_scheme_or_drive("Pictures/image.png"));
+        assert!(!attr_value_is_dangerous("partname", "/word/document.xml"));
+        assert!(attr_value_is_dangerous("href", "/etc/passwd"));
+    }
+
+    #[test]
+    fn scrub_preserves_content_types_and_package_relative_rels() {
+        let types = r#"<?xml version="1.0"?><Types>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>"#;
+        let scrubbed_types = scrub_xml_external_urls(types);
+        assert!(scrubbed_types.contains("PartName=\"/word/document.xml\""), "{scrubbed_types}");
+        assert!(scrubbed_types.contains("PartName=\"/ppt/slides/slide1.xml\""), "{scrubbed_types}");
+        assert!(!package_text_still_dangerous(&scrubbed_types), "{scrubbed_types}");
+
+        let rels = r#"<?xml version="1.0"?>
+<Relationships>
+<Relationship Id="rId1" Type="http://example/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+<Relationship Id="rId2" Type="http://example/theme" Target="/ppt/theme/theme1.xml"/>
+<Relationship Id="rId3" Type="http://example/media" Target="../media/image1.png"/>
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(scrubbed.contains("../slideLayouts/slideLayout1.xml"), "{scrubbed}");
+        assert!(scrubbed.contains("/ppt/theme/theme1.xml"), "{scrubbed}");
+        assert!(scrubbed.contains("../media/image1.png"), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_ignores_equals_quotes_in_text_when_finding_attrs() {
+        // Quotes in text must not make the scrubber skip a later external href.
+        let xml = r#"<w:t>He said = "hello"</w:t><a href="file:///etc/passwd"/>"#;
+        let scrubbed = scrub_xml_external_urls(xml);
+        assert!(scrubbed.contains("He said = \"hello\""), "{scrubbed}");
+        assert!(!scrubbed.contains("file:///etc/passwd"), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn targetmode_with_whitespace_around_equals_is_external() {
+        let elem = r#"<Relationship Id="rId1" Target="media/a.png" TargetMode = "External"/>"#;
+        assert!(relationship_is_external(elem));
+        let scrubbed = scrub_rels_xml(&format!(r#"<?xml version="1.0"?><Relationships>{elem}</Relationships>"#));
+        assert!(!scrubbed.contains("rId1"), "{scrubbed}");
+        assert!(!scrubbed.contains("TargetMode"), "{scrubbed}");
+    }
+
+    #[test]
+    fn targetmode_entity_encoded_external_is_detected() {
+        // Entity form of External must not evade the TargetMode check.
+        let elem = r#"<Relationship Id="rId1" Target="media/a.png" TargetMode="&#69;xternal"/>"#;
+        assert!(relationship_is_external(elem));
+        let scrubbed = scrub_rels_xml(&format!(r#"<?xml version="1.0"?><Relationships>{elem}</Relationships>"#));
+        assert!(!scrubbed.contains("rId1"), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn package_with_embeddings_or_webservice_is_refused() {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", b"<w:document/>");
+        store_entry(&mut out, &mut central, "word/embeddings/oleObject1.bin", b"OLE");
+        let start = out.len() as u32;
+        let size = central.len() as u32;
+        out.append(&mut central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(2u16.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        assert!(scrub_office_package(&out).is_none());
+
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "xl/worksheets/sheet1.xml", b"<c><f>WEBSERVICE(\"http://evil\")</f></c>");
+        let start2 = out2.len() as u32;
+        let size2 = central2.len() as u32;
+        out2.append(&mut central2);
+        out2.extend(0x0605_4b50u32.to_le_bytes());
+        out2.extend([0u8; 4]);
+        out2.extend(1u16.to_le_bytes());
+        out2.extend(1u16.to_le_bytes());
+        out2.extend(size2.to_le_bytes());
+        out2.extend(start2.to_le_bytes());
+        out2.extend(0u16.to_le_bytes());
+        assert!(scrub_office_package(&out2).is_none());
     }
 
     #[test]
@@ -1579,7 +1832,8 @@ file:///etc/passwd
         let xcu = std::fs::read_to_string(profile.join("user/registrymodifications.xcu")).unwrap();
         assert!(xcu.contains("MacroSecurityLevel"));
         assert!(xcu.contains("DisableMacrosExecution"));
-        assert!(xcu.contains("BlockUntrustedRefererLinks"));
+        assert!(xcu.contains("/org.openoffice.Office.Common/Security/Scripting") && xcu.contains("BlockUntrustedRefererLinks"), "{xcu}");
+        assert!(!xcu.contains("Security/Net"), "{xcu}");
         assert!(xcu.contains("<value>0</value>"), "Link must be Never (0): {xcu}");
         assert!(!xcu.contains("WarningObjects"), "{xcu}");
     }
