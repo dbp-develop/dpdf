@@ -1,5 +1,6 @@
 # Where PdfCraft falls short of Acrobat Pro
 
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 7: accented Latin OCR via PP-OCRv5 Latin; CJK/scripts and Unicode layer remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 3: keep MCID tags on paragraph rewrite; sibling subset font reuse; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-15 · **Last updated:** 2026-10-15 · **Change:** minor (gap 12: reading order is scored, not just word F1) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -37,7 +38,7 @@ update the numbers.
 | 3 | Editing existing text is fragile on real files | feature | 100–180 | [target-app-parity.md](target-app-parity.md) |
 | 5 | Chinese UI shows missing-glyph boxes in releases | localization | 6–12 | [localization-parity.md](localization-parity.md) |
 | 6 | Open-issue backlog of wrong results in shipped features | stability | 45–80 | this file |
-| 7 | OCR reads only unaccented Latin | feature | 40–75 | [file-format-parity.md](file-format-parity.md) |
+| 7 | OCR past English still missing scripts and a Unicode layer | feature | 25–50 | [file-format-parity.md](file-format-parity.md) |
 | 8 | Office export weak, Office import partial | file format | 35–70 | [file-format-parity.md](file-format-parity.md) |
 | 9 | No Preflight; PDF/A partial; PDF/X and PDF/UA absent | standards | 65–115 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 10 | Signatures: no PKCS #11, timestamp servers or online revocation | feature, hardware | 40–70 | [pdf-spec-parity.md](pdf-spec-parity.md) |
@@ -156,16 +157,19 @@ update the numbers.
   (`AGENTS.md` §4).
 - **Estimate:** 45–80 h (≈ 0.2–0.4 h per issue). **Doc:** this file.
 
-### 7. OCR reads only unaccented Latin
+### 7. OCR past English still missing scripts and a Unicode layer
 
-- **Missing:** every other script and accented Latin; editable-text output; deskew, rotation,
-  despeckle, background and camera clean-up; MRC compression; pluggable engines; OCR in the
-  browser; scanner input.
-- **Evidence:** `ocr.ocr-languages` partial ("the models read only the Latin alphabet without
-  accents"); 19 of 26 OCR features planned; [#744](https://github.com/storytold/pdfcraft/issues/744)
-  (Dutch). Acrobat ships on-device recognition for dozens of languages.
+- **Missing:** CJK, Cyrillic, Arabic, Hebrew and Indic; a Unicode searchable layer (Czech/Polish
+  letters outside WinAnsi still become `?`); editable-text output for a whole page; deskew,
+  rotation, despeckle, background and camera clean-up as OCR options; MRC compression; pluggable
+  engines; OCR in the browser; scanner input.
+- **Evidence:** `ocr.ocr-languages` partial — English (ocrs) plus Latin (accented) and named
+  European languages (fr, de, es, pt, it, nl, da, no, sv, is, fi, cs, pl) via PP-OCRv5 Latin when
+  `latin-recognition.onnx` is installed; [#524](https://github.com/storytold/pdfcraft/issues/524),
+  [#744](https://github.com/storytold/pdfcraft/issues/744). Acrobat ships on-device recognition for
+  dozens of languages and scripts.
 - **Impact:** scanned documents are a core Pro workflow outside English.
-- **Estimate:** 40–75 h, partly blocked on openly licensed models. **Doc:**
+- **Estimate:** 25–50 h remaining after accented Latin. **Doc:**
   [file-format-parity.md](file-format-parity.md).
 
 ### 8. Office export weak, Office import partial

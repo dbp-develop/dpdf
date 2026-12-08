@@ -67,12 +67,37 @@ pub struct OcrRun {
     pub progress: Arc<Mutex<OcrProgress>>,
 }
 
+/// Whether Recognize Text can run for `language` (English ocrs models, plus the Latin
+/// PP-OCR model when the language needs it). Not [`pdfcraft_engine::ocr::available`], which
+/// only checks English.
+pub(crate) fn can_recognize(language: &str) -> bool {
+    pdfcraft_engine::ocr::language_available(language)
+}
+
+/// Notice when the models for `language` are missing. English and accented Latin use different
+/// files; say so when only the Latin set is absent.
+pub(crate) fn missing_models_notice(language: &str) -> Option<&'static str> {
+    if can_recognize(language) {
+        return None;
+    }
+    if pdfcraft_engine::ocr::available() && language != "en" {
+        Some(
+            "Accented Latin recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.",
+        )
+    } else {
+        Some(
+            "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.",
+        )
+    }
+}
+
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (bool, bool) {
     let pages = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(1, |d| d.info.pages.len().max(1));
-    let available = pdfcraft_engine::ocr::available();
     let d = &mut app.ocr_draft;
     d.to = d.to.clamp(1, pages);
     d.from = d.from.clamp(1, d.to);
+    let ready = can_recognize(&d.language);
+    let missing = missing_models_notice(&d.language);
     ui.label(egui::RichText::new(tl!("Recognize Text")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     let group = |ui: &mut egui::Ui, title: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
@@ -123,21 +148,15 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         ui.add(crate::widgets::checkbox(&mut d.text_pages, tl!("Also recognize pages that already have text")))
             .on_hover_text(tl!("Pictures on those pages are recognized too; words already in the page's text are not added again"));
     });
-    if !available {
-        ui.label(
-            egui::RichText::new(tl!(
-                "Text recognition isn't installed: its model files are missing. Reinstall dpdf, or set DPDF_MODELS to the folder that holds them."
-            ))
-            .small()
-            .color(t.text_muted),
-        );
+    if let Some(notice) = missing {
+        ui.label(egui::RichText::new(tl!(notice)).small().color(t.text_muted));
         ui.add_space(6.0);
     }
     ui.add_space(6.0);
     let (mut go, mut cancel) = (false, false);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add_enabled_ui(available, |ui| widgets::pill_button(ui, tl!("Recognize text"), true)).inner.clicked() {
+            if ui.add_enabled_ui(ready, |ui| widgets::pill_button(ui, tl!("Recognize text"), true)).inner.clicked() {
                 go = true;
             }
             if widgets::pill_button(ui, tl!("Cancel"), false).clicked() {
@@ -158,6 +177,10 @@ impl PdfCraftApp {
         }
         if let Some(why) = self.session.get(id).and_then(|d| d.read_only_reason.clone()) {
             self.notify(why);
+            return;
+        }
+        if let Some(notice) = missing_models_notice(&self.ocr_draft.language) {
+            self.notify_tr(notice);
             return;
         }
         let d = &self.ocr_draft;
@@ -367,5 +390,53 @@ impl PdfCraftApp {
             }
             Err(e) => self.notify_error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recognize Text used to enable the button from English-only `available()`. Pin the
+    /// language-aware gate so German without `latin-recognition.onnx` stays disabled.
+    #[test]
+    fn can_recognize_follows_language_available() {
+        for (code, _) in LANGUAGES {
+            assert_eq!(can_recognize(code), pdfcraft_engine::ocr::language_available(code), "{code}");
+        }
+        // Production body (above this module) must enable the button from `ready` / can_recognize.
+        let production = include_str!("ocr_ui.rs").split("mod tests").next().unwrap_or("");
+        assert!(production.contains("let ready = can_recognize(&d.language);"), "{production}");
+        assert!(production.contains("add_enabled_ui(ready,"), "Recognize must key off language readiness");
+        assert!(!production.contains("add_enabled_ui(available,"), "do not enable Recognize from English-only available()");
+    }
+
+    #[test]
+    fn missing_latin_models_get_their_own_notice() {
+        // English notice when nothing is installed; Latin-specific when English is present.
+        if pdfcraft_engine::ocr::available() && !pdfcraft_engine::ocr::language_available("de") {
+            let notice = missing_models_notice("de").expect("German needs a notice");
+            assert!(notice.contains("Accented Latin"), "{notice}");
+            assert!(missing_models_notice("en").is_none());
+        }
+        if !pdfcraft_engine::ocr::available() {
+            assert!(missing_models_notice("en").is_some_and(|n| n.contains("Text recognition")));
+            assert!(missing_models_notice("de").is_some_and(|n| n.contains("Text recognition")));
+        }
+        if pdfcraft_engine::ocr::language_available("de") {
+            assert_eq!(missing_models_notice("de"), None);
+        }
+    }
+
+    /// `Models::search_dirs` only reads `PDFCRAFT_MODELS` — production copy must name that var.
+    #[test]
+    fn missing_models_notice_names_the_env_var_the_loader_reads() {
+        // Unknown code is never installed, so we always get a notice (Latin path when English models exist).
+        let notice = missing_models_notice("zz_force_missing").expect("unsupported language is not ready");
+        assert!(notice.contains("PDFCRAFT_MODELS"), "{notice}");
+        assert!(!notice.contains("DPDF_"), "{notice}");
+        let production = include_str!("ocr_ui.rs").split("mod tests").next().unwrap_or("");
+        assert!(production.contains("PDFCRAFT_MODELS"));
+        assert!(!production.contains("DPDF_"), "dialog must not advertise an env var the loader ignores");
     }
 }

@@ -3492,6 +3492,31 @@ fn synthetic_ocr_scan_keeps_the_original_page_size_without_models() {
     assert_eq!(page_texts(&s, id), [""], "the scan has no text until OCR runs");
 }
 
+/// Accented Latin (#524): with the Latin model installed, German umlauts and ß stay searchable.
+#[test]
+fn recognize_text_keeps_german_umlauts_when_latin_model_installed() {
+    if !ocr::language_available("de") {
+        eprintln!("skipped: Latin OCR models not installed");
+        return;
+    }
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let text = s.create_from_text("de", "Für Förderband Größe und Grüßen: übersenden.").unwrap();
+    let id = s.open("de.pdf", None, text, None).unwrap();
+    let png = export::Exporter::new(s.get(id).unwrap()).png(0, 200.0).unwrap();
+    let scan = s.create_from_images(&[("scan.png".into(), png)]).unwrap();
+    let sid = s.open("scan.pdf", None, scan, None).unwrap();
+    let found = s.recognize_text(sid, &[], ocr::OcrSettings { language: "de".into(), ..Default::default() }).unwrap();
+    assert!(found[0].skipped.is_none(), "{found:?}");
+    let layer = page_texts(&s, sid)[0].to_lowercase();
+    for needle in ["für", "förderband", "größe", "grüßen", "übersenden"] {
+        assert!(layer.contains(needle), "missing {needle:?} in {layer:?}");
+    }
+    assert!(matches!(
+        s.recognize_text(sid, &[], ocr::OcrSettings { language: "xx".into(), ..Default::default() }),
+        Err(e) if e.contains("unsupported")
+    ));
+}
+
 #[test]
 fn recognize_text_makes_a_scanned_page_searchable() {
     if !ocr::available() {
