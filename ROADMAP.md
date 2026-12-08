@@ -173,6 +173,8 @@ Ranked; detail and the full milestone table in [docs/roadmap.md](docs/roadmap.md
 ## Progress log
 
 - **2026-12-09 (M10, create.from-office):** Create PDF from Office is partial: LibreOffice/`soffice` sidecar when on PATH for layout-preserving Word/Excel/PowerPoint/OpenDocument conversion; built-in `.docx` fallback keeps paragraphs, Heading 1/2, basic tables and PNG/JPEG images. Wired through `convert_to_pdf`, Create ▸ Single/Multiple files, and `doc_create`/`doc_create_multiple`. Word export keeps `/BaseFont` family hints and positions tall multi-column pages. Gap 8 estimate 35–70 h remaining.
+- **2026-12-09 (M7, gap 3):** Edit text keeps structure tags when rewriting a paragraph whose producer wrapped only the show operators in `/P << /MCID n >> BDC … EMC` inside `BT`: the replacement is re-wrapped, emptied shells are dropped, and ActualText on those tags is refreshed. Sibling same-face subsets on the page complete missing glyphs before Helvetica. `edit.keep-tags-on-edit` → partial. Remaining: full structure-tree fidelity, nested non-structure markers, mixed multi-MCID paragraphs, CJK/RTL depth, rotated text tooling, vectors. Estimates unchanged.
+
 - **2026-10-19 (M14, #3373):** The main menu and its long submenus scroll in short windows, keeping their commands reachable. Estimates unchanged.
 
 - **2026-10-19 (M3, #3387):** Save-prompt shortcuts yield to later consent and utility dialogs; a synthetic UI regression checks that an edited document stays open. Estimates unchanged.

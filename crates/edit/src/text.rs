@@ -1769,6 +1769,30 @@ fn source_program_completes(doc: &Document, fonts: &Dict, line: &TextLine, text:
     !missing.is_empty() && source_program(doc, fonts, &line.font).is_some_and(|bytes| pdfcraft_fonts::embedding::covers(&bytes, &missing))
 }
 
+/// Whether another resource of the same face on the page can show characters `line`'s subset lacks.
+/// Routes those rewrites through the styled path, which already picks sibling subsets per glyph.
+fn sibling_face_completes(doc: &Document, fonts: &Dict, line: &TextLine, text: &str) -> bool {
+    let Some(metrics) = fonts.get(line.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|f| Metrics::from_dict(doc, &f)) else {
+        return false;
+    };
+    let missing: String = text.chars().filter(|c| !c.is_whitespace() && !source_encodes(&metrics, &c.to_string())).collect();
+    if missing.is_empty() {
+        return false;
+    }
+    let key = pdfcraft_fonts::embedding::face_key(&line.base_font);
+    fonts.iter().any(|(name, font)| {
+        if name == line.font.as_bytes() {
+            return false;
+        }
+        let resolved = doc.resolve(font);
+        let Some(dict) = resolved.as_dict() else {
+            return false;
+        };
+        let m = Metrics::from_dict(doc, dict);
+        pdfcraft_fonts::embedding::face_key(&m.base_font) == key && missing.chars().all(|c| source_encodes(&m, &c.to_string()))
+    })
+}
+
 /// A subset may contain all the letters but no space glyph: producers use another subset
 /// or a positioning operator for spaces. Do the same instead of substituting the whole font.
 fn source_encodes(metrics: &Metrics, text: &str) -> bool {
@@ -1973,6 +1997,87 @@ fn font_size_before(ops: &[Op], at: usize) -> Option<f64> {
 /// (within the tolerance that joins showing operators onto one line). A neighbouring line can
 /// share box area when the leading is tighter than the font's ascent plus descent; its baseline
 /// is farther away, so it stays.
+/// Structure-tag names that define paragraph/heading scopes (same set as [`interpret`]).
+fn is_structure_tag(name: &[u8]) -> bool {
+    matches!(name, b"P" | b"H" | b"H1" | b"H2" | b"H3" | b"H4" | b"H5" | b"H6" | b"LI" | b"TD" | b"TH")
+}
+
+/// Index of the `EMC` that closes the `BMC`/`BDC` at `open`, or `None` if unbalanced or too deep.
+fn matching_emc(ops: &[Op], open: usize) -> Option<usize> {
+    if !matches!(ops.get(open).map(|o| o.op.as_slice()), Some(b"BMC" | b"BDC")) {
+        return None;
+    }
+    let mut depth = 1usize;
+    for (i, op) in ops.iter().enumerate().skip(open.saturating_add(1)).take(65_536) {
+        match op.op.as_slice() {
+            b"BMC" | b"BDC" => depth = depth.saturating_add(1),
+            b"EMC" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// When a rewrite would leave the paragraph's structure tag empty (the producer wrapped only the
+/// show operators inside `BT`, or ActualText already put the markers in the drop set), return the
+/// open marker so the rewrite can re-wrap and drop the emptied shell. `insert_at` is where the new
+/// operators are spliced.
+pub(crate) fn structure_tag_to_rewrap(
+    ops: &[Op],
+    members: &[&TextLine],
+    drop: &std::collections::HashSet<usize>,
+    insert_at: usize,
+) -> Option<(Op, usize, usize)> {
+    let open = members.first().and_then(|line| line.scope)?;
+    if members.iter().any(|line| line.scope != Some(open)) {
+        return None;
+    }
+    let opener = ops.get(open)?;
+    if !matches!(opener.op.as_slice(), b"BMC" | b"BDC") || !opener.name(0).is_some_and(is_structure_tag) {
+        return None;
+    }
+    let close = matching_emc(ops, open)?;
+    // Markers already wrap the insert point and stay in the stream: leave them.
+    let markers_dropped = drop.contains(&open) || drop.contains(&close);
+    if !markers_dropped && insert_at > open {
+        return None;
+    }
+    Some((opener.clone(), open, close))
+}
+
+/// Wrap rewritten paragraph operators in `tag` … `EMC`. Caps ActualText length like the reader.
+pub(crate) fn wrap_with_structure_tag(block_ops: &mut Vec<Op>, mut tag: Op, actual_text: Option<&str>) {
+    if let Some(text) = actual_text.filter(|t| t.len() <= 4_000_000)
+        && let Some(Object::Dict(properties)) = tag.operands.get_mut(1)
+        && properties.get(b"ActualText").is_some()
+    {
+        properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
+    }
+    block_ops.insert(0, tag);
+    block_ops.push(Op::new("EMC", vec![]));
+}
+
+/// Apply [`structure_tag_to_rewrap`] to `block_ops` / `drop` for a paragraph rewrite.
+pub(crate) fn preserve_structure_tag(
+    ops: &[Op],
+    members: &[&TextLine],
+    drop: &mut std::collections::HashSet<usize>,
+    insert_at: usize,
+    block_ops: &mut Vec<Op>,
+    actual_text: Option<&str>,
+) {
+    if let Some((tag, open, close)) = structure_tag_to_rewrap(ops, members, drop, insert_at) {
+        drop.insert(open);
+        drop.insert(close);
+        wrap_with_structure_tag(block_ops, tag, actual_text);
+    }
+}
+
 fn coincident_ops(lines: &[TextLine], targets: &[&TextLine]) -> std::collections::HashSet<usize> {
     let area = |r: [f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).max(0.0);
     let mut drop = std::collections::HashSet::new();
@@ -2240,7 +2345,9 @@ fn rewrite_block_from(
                     || pdfcraft_fonts::source_shaping::required(draft)
                     || !pdfcraft_fonts::embedding::matching_faces(&b.base_font).is_empty()
             }) || registered_face
-                || text.is_some_and(|draft| source_program_completes(doc, &fonts_res, first, draft))
+                || text.is_some_and(|draft| {
+                    source_program_completes(doc, &fonts_res, first, draft) || sibling_face_completes(doc, &fonts_res, first, draft)
+                })
                 || b.rows.iter().any(|row| row.len() > 1)
                 || members.iter().any(|line| line.font != first.font || line.size != first.size || line.color != first.color))
                 && style.family.is_none()
@@ -2563,6 +2670,9 @@ fn rewrite_block_from(
         block_ops.push(Op::new("Tm", emit.tlm.iter().map(|v| n(*v)).collect()));
     }
     let at = if split { start } else { emit.bt_op };
+    // Producers often wrap only the show operator in `/P << /MCID n >> BDC … EMC` inside `BT`.
+    // The rewrite lands at `BT`, so re-wrap or the tag is left empty and the new text untagged.
+    preserve_structure_tag(&ops, &members, &mut drop, at, &mut block_ops, Some(&flat));
     let new_data = splice(&pieces, &ops, |i| {
         let insert = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
         (insert, !drop.contains(&i))

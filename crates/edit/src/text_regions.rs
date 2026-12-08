@@ -836,6 +836,8 @@ pub(super) fn rewrite_styled_block(
         block_ops.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
     }
     let at = if split { start } else { o.bt_op };
+    // Same as the single-style path: keep `/P << /MCID … >>` (and kin) around relocated text.
+    preserve_structure_tag(&ops, &members, &mut drop, at, &mut block_ops, Some(draft));
     let data = splice(&pieces, &ops, |i| (if i == at { std::mem::take(&mut block_ops) } else { Vec::new() }, !drop.contains(&i)));
     let contents = rewritten_contents(doc, &streams, data);
     res.set(b"Font".to_vec(), Object::Dict(fonts));

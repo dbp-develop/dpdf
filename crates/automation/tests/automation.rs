@@ -2747,6 +2747,54 @@ fn split_streams_pdf() -> Vec<u8> {
     out
 }
 
+/// Tagged paragraph whose MCID wraps only the show operator inside BT: after text_edit the
+/// replacement stays inside that MCID (and the structure tree's MCID reference stays meaningful).
+#[test]
+fn editing_tagged_text_keeps_its_mcid_through_tools() {
+    let dir = workdir("edit-keep-tags");
+    let content = "BT /F1 12 Tf 72 700 Td /P << /MCID 0 >> BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> /StructParents 0 >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /StructTreeRoot /K 6 0 R /ParentTree 8 0 R >>".into(),
+        "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K 0 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Nums [0 [6 0 R]] >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    std::fs::write(dir.join("tagged.pdf"), out).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "tagged.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "text_edit", json!({ "doc": doc, "page": 1, "paragraph": 1, "text": "Edited tagged" }));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "out.pdf" }));
+    // Reopen and check the paragraph text plus that accessibility still sees the P tag's MCID text.
+    let re = ok(&mut a, "doc_open", json!({ "path": "out.pdf" }))["doc"].as_u64().unwrap();
+    let paras = ok(&mut a, "text_paragraphs", json!({ "doc": re, "page": 1 }));
+    assert_eq!(paras["paragraphs"][0]["text"], "Edited tagged");
+    let tags = ok(&mut a, "accessibility_tags", json!({ "doc": re, "types": ["P"] }));
+    assert!(tags["count"].as_u64().unwrap_or(0) >= 1, "{tags}");
+    let content = ok(
+        &mut a,
+        "accessibility_tag_content",
+        json!({ "doc": re, "object": tags["tags"][0]["object"], "generation": tags["tags"][0]["generation"] }),
+    );
+    let texts: Vec<&str> = content["content"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("Edited")), "MCID content must include edited text: {content}");
+}
+
 #[test]
 fn a_line_split_across_content_streams_is_listed_and_edited() {
     let dir = workdir("split-streams");

@@ -5218,3 +5218,131 @@ fn a_clipping_copy_on_the_same_baseline_is_refused() {
     assert!(matches!(&block, Err(EditError::Invalid(m)) if m.contains("clipping path")), "{block:?}");
     assert_eq!(text::text_lines(&doc, 0).unwrap().len(), 2, "refused means untouched");
 }
+
+/// Whether `needle` is drawn inside a marked-content sequence that carries `/MCID`.
+fn show_is_inside_mcid(doc: &Document, needle: &str) -> bool {
+    let joined = streams(doc, 0).join("\n");
+    let ops = pdfcraft_content::parse(joined.as_bytes()).ops;
+    let mut mcid_depth = 0i32;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut found = false;
+    for op in &ops {
+        match op.op.as_slice() {
+            b"BDC" => {
+                let has = match op.operands.get(1) {
+                    Some(Object::Dict(d)) => d.get(b"MCID").is_some(),
+                    Some(Object::Name(_)) => true, // named property lists are resolved elsewhere; treat as tagged
+                    _ => false,
+                };
+                if stack.len() < 256 {
+                    stack.push(has);
+                    if has {
+                        mcid_depth = mcid_depth.saturating_add(1);
+                    }
+                }
+            }
+            b"BMC" if stack.len() < 256 => stack.push(false),
+            b"EMC" if stack.pop() == Some(true) => {
+                mcid_depth = mcid_depth.saturating_sub(1);
+            }
+            b"BMC" | b"EMC" => {}
+            b"Tj" | b"'" | b"\"" => {
+                if let Some(s) = op.operands.last().and_then(Object::as_string)
+                    && s.to_text().contains(needle)
+                {
+                    found = mcid_depth > 0;
+                }
+            }
+            b"TJ" => {
+                if let Some(arr) = op.operands.first().and_then(Object::as_array) {
+                    let text: String = arr.iter().filter_map(Object::as_string).map(|s| s.to_text()).collect();
+                    if text.contains(needle) {
+                        found = mcid_depth > 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Producers wrap only the show operator in `/P << /MCID n >> BDC … EMC` inside `BT`. A paragraph
+/// rewrite used to land at `BT`, leave the MCID empty, and draw the new text untagged.
+#[test]
+fn rewriting_keeps_an_inline_mcid_around_the_new_text() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 >> BDC (Hello) Tj EMC ET");
+    assert!(show_is_inside_mcid(&doc, "Hello"), "fixture must start tagged");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited");
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "edited text must stay inside MCID: {joined}");
+    // The emptied inline shell must not linger as a second, empty MCID.
+    let opens = pdfcraft_content::parse(joined.as_bytes()).ops.iter().filter(|o| o.is("BDC")).count();
+    assert_eq!(opens, 1, "one structure tag, not an empty leftover: {joined}");
+}
+
+/// When the structure tag already wraps `BT`, the rewrite stays inside it (and may leave an empty
+/// text object). Re-wrapping must not invent a second MCID.
+#[test]
+fn rewriting_inside_an_outer_mcid_does_not_duplicate_the_tag() {
+    let mut doc = text_page("/P << /MCID 0 >> BDC BT /F1 12 Tf 72 700 Td (Hello) Tj ET EMC");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    let opens = pdfcraft_content::parse(joined.as_bytes()).ops.iter().filter(|o| o.is("BDC")).count();
+    assert_eq!(opens, 1, "still one MCID: {joined}");
+}
+
+/// A heading tag with ActualText is dropped with the show ops when ActualText was folded in;
+/// the rewrite must re-emit it and refresh ActualText to the new wording.
+#[test]
+fn rewriting_refreshes_actual_text_on_a_structure_tag() {
+    let mut doc = text_page("/H1 << /MCID 3 /ActualText (Hello) >> BDC BT /F1 12 Tf 72 700 Td (Hello) Tj ET EMC");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited heading"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    assert!(joined.contains("/MCID 3") && joined.contains("Edited heading"), "{joined}");
+}
+
+/// Two subsets of the same face on one page: editing a line whose subset lacks a letter that
+/// the sibling subset has must reuse that face, not substitute Helvetica.
+#[test]
+fn sibling_subset_completes_missing_glyphs_instead_of_helvetica() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F2 5 0 R /F3 6 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\nBT /F2 10 Tf 72 600 Td (ab) Tj ET\nendstream", "BT /F2 10 Tf 72 600 Td (ab) Tj ET".len()),
+        // Subset of Arial with a and b only (c width 0 → missing).
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 99 /Widths [500 520 0] /Encoding /WinAnsiEncoding >>"
+            .into(),
+        // Sibling subset of the same face with c.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 99 /LastChar 99 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    let edit = text::rewrite_block(&mut doc, 0, 0, Some("abc"), &Default::default()).unwrap();
+    assert_eq!(edit.substituted, None, "sibling subset must complete the glyph");
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(joined.contains("(c)") && joined.contains("/F3"), "sibling subset draws c: {joined}");
+    assert!(!joined.contains("Helvetica") && !joined.contains("/PCEd"), "must not substitute Helvetica: {joined}");
+    let block = &text::text_blocks(&doc, 0).unwrap()[0];
+    assert_eq!(block.text, "abc", "paragraph reuses sibling subset glyphs");
+    assert!(block.base_font.contains("Arial"), "kept the Arial face, got {}", block.base_font);
+}
