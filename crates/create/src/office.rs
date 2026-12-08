@@ -447,27 +447,62 @@ fn relationship_type_is_unsafe_ole_or_control(ty_lower: &str) -> bool {
         || ty_lower.contains("activex")
 }
 
-/// Field/DDE/WEBSERVICE content in element text / CDATA (not tag names or attributes).
+/// Field/DDE/WEBSERVICE content in element text, CDATA, and field-instruction attributes.
 fn xml_has_unsafe_external_content(text: &str) -> bool {
     // Decode char refs so `&#87;EBSERVICE` / `&#68;DEAUTO` cannot bypass substring checks.
-    let upper = decode_xml_char_refs(&xml_character_data(text)).to_ascii_uppercase();
-    if upper.contains("WEBSERVICE")
+    let body = decode_xml_char_refs(&xml_character_data(text));
+    if text_has_unique_external_field_markers(&body) || classic_excel_dde_formula(&body.to_ascii_uppercase()) {
+        return true;
+    }
+    // Word `w:fldSimple w:instr="…"`, Excel formula attrs, etc. — not covered by character-data scan.
+    field_instruction_attrs_are_unsafe(text)
+}
+
+/// Markers that are field/formula names, not ordinary English prose.
+fn text_has_unique_external_field_markers(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("WEBSERVICE")
         || upper.contains("INCLUDETEXT")
         || upper.contains("INCLUDEPICTURE")
         || upper.contains("DDEAUTO")
         || upper.contains("DDE(")
         || upper.contains("|DDE")
-    {
+}
+
+/// Scan `instr` / formula attribute values for external field instructions (fldSimple, etc.).
+fn field_instruction_attrs_are_unsafe(xml: &str) -> bool {
+    for_each_start_tag(xml, |tag| {
+        let mut rest = tag;
+        while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
+            let name = attr_name_before(rest, eq_at).to_ascii_lowercase();
+            let after_eq = rest.get(eq_at..).unwrap_or_default();
+            let value_start = after_eq.find(quote).map(|i| i.saturating_add(1)).unwrap_or(1);
+            let body = after_eq.get(value_start..).unwrap_or_default();
+            let Some(end) = body.find(quote) else {
+                return true;
+            };
+            let raw = body.get(..end).unwrap_or_default();
+            let decoded = decode_xml_char_refs(raw);
+            if is_field_instruction_attr(&name) && field_instruction_value_is_unsafe(&decoded) {
+                return true;
+            }
+            rest = body.get(end.saturating_add(1)..).unwrap_or_default();
+        }
+        false
+    })
+}
+
+fn is_field_instruction_attr(name: &str) -> bool {
+    name == "instr" || name.ends_with(":instr") || name == "w:instr" || name == "formula" || name.ends_with(":formula")
+}
+
+fn field_instruction_value_is_unsafe(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    if text_has_unique_external_field_markers(value) || classic_excel_dde_formula(&upper) {
         return true;
     }
-    if field_name_token(&upper, "DDE")
-        || field_name_token(&upper, "LINK")
-        || field_name_token(&upper, "IMPORT")
-        || field_name_token(&upper, "HYPERLINK")
-    {
-        return true;
-    }
-    classic_excel_dde_formula(&upper)
+    // Scoped to instruction attrs only — LINK/IMPORT/DDE/HYPERLINK here are field opcodes.
+    field_name_token(&upper, "DDE") || field_name_token(&upper, "LINK") || field_name_token(&upper, "IMPORT") || field_name_token(&upper, "HYPERLINK")
 }
 
 /// Refuse DOCTYPE/ENTITY, dangerous PIs, and unclosed tags (fail closed for XXE / scrub skips).
@@ -598,20 +633,29 @@ fn field_name_token(upper: &str, name: &str) -> bool {
     false
 }
 
-/// Classic Excel DDE: `CMD|'/C …'!A0` / `APP|topic!item`.
+/// Classic Excel DDE: `CMD|'/C …'!A0` / `APP|topic!item`. Checks every `|`, not only the first.
 fn classic_excel_dde_formula(upper: &str) -> bool {
-    let Some(pipe) = upper.find('|') else {
-        return false;
-    };
-    let before = upper.get(..pipe).unwrap_or_default();
-    let after = upper.get(pipe.saturating_add(1)..).unwrap_or_default();
-    if !after.contains('!') {
-        return false;
+    let bytes = upper.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = upper.get(from..).and_then(|rest| rest.find('|')) {
+        let pipe = from.saturating_add(rel);
+        let before = upper.get(..pipe).unwrap_or_default();
+        let after = upper.get(pipe.saturating_add(1)..).unwrap_or_default();
+        if after.contains('!') {
+            let app = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+            if !app.is_empty()
+                && app.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (after.starts_with('\'') || after.starts_with('"') || after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            {
+                return true;
+            }
+        }
+        from = pipe.saturating_add(1);
+        if from >= bytes.len() {
+            break;
+        }
     }
-    let app = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
-    !app.is_empty()
-        && app.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && (after.starts_with('\'') || after.starts_with('"') || after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    false
 }
 
 /// True when scrubbed XML still has external link attributes inside tags.
@@ -671,6 +715,10 @@ fn attr_value_is_dangerous(name: &str, value: &str) -> bool {
     }
     if is_linkish_attr(name) {
         return href_is_external(value);
+    }
+    // Word fldSimple `w:instr` and similar carry field opcodes, not just URL schemes.
+    if is_field_instruction_attr(name) {
+        return field_instruction_value_is_unsafe(value);
     }
     // Non-link attrs: only scheme/UNC/drive filesystem URLs (not OPC PartName paths).
     // Case-fold so `FILE:` / `SmB:` cannot bypass scrubbing.
@@ -2034,6 +2082,38 @@ mod tests {
         store_entry(&mut out2, &mut central2, "xl/worksheets/sheet1.xml", b"<c><f>CMD|'/C calc.exe'!A0</f></c>");
         let zip2 = finish_zip(&mut out2, &mut central2, 1);
         assert!(scrub_office_package(&zip2).is_none());
+    }
+
+    #[test]
+    fn fldsimple_instr_attr_includetext_is_refused() {
+        let xml = r#"<w:fldSimple w:instr=" INCLUDETEXT &quot;C:\\secret.txt&quot; "/><w:t>ok</w:t>"#;
+        assert!(xml_has_unsafe_external_content(xml));
+        assert!(field_instruction_attrs_are_unsafe(xml));
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{xml}</w:document>"#).as_bytes());
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+    }
+
+    #[test]
+    fn prose_with_link_or_import_words_is_not_refused() {
+        let prose = r#"<w:t>Please link the import checklist and review the hyperlink style guide about DDE.</w:t>"#;
+        assert!(!xml_has_unsafe_external_content(prose));
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{prose}</w:document>"#).as_bytes());
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_some());
+    }
+
+    #[test]
+    fn classic_excel_dde_checks_every_pipe_not_only_first() {
+        // An earlier benign `|` must not hide a later DDE formula.
+        let xml = r#"<c><f>notes: a|b</f></c><c><f>CMD|'/C calc.exe'!A0</f></c>"#;
+        assert!(classic_excel_dde_formula(&xml.to_ascii_uppercase()));
+        assert!(xml_has_unsafe_external_content(xml));
+        assert!(!classic_excel_dde_formula("NOTES: A|B AND C|D WITHOUT BANG"));
     }
 
     #[test]
