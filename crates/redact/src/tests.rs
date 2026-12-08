@@ -2349,6 +2349,48 @@ fn a_hostile_icc_component_count_is_refused_not_multiplied_into_a_crash() {
     }
 }
 
+/// Samples under a mark that are already clear-bits must still rewrite when `/Alternates` or
+/// trailing decoded payload would otherwise survive (`changed == 0` is not "nothing to do").
+#[test]
+fn already_clear_image_under_mark_still_drops_alternates_and_trailing() {
+    // 8×2 DeviceGray: 16 sample bytes already zero under the mark, plus trailing secret payload.
+    let mut samples = vec![0u8; 16];
+    samples.extend(b"LEAK_TRAIL_PAYLOAD");
+    let mut doc = one_page(
+        b"q 8 0 0 10 10 10 cm /Im Do Q",
+        "/XObject << /Im 7 0 R >>",
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Alternates [<< /Image 8 0 R >>]",
+                samples,
+            ),
+            stream("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", b"LEAK_ALT_CLEAR"),
+        ],
+    );
+    // Partial coverage of the image (top half in page space for this cm).
+    mark(&mut doc, 0, &[[10.0, 15.0, 18.0, 20.0]], "");
+    assert!(under(&mut doc, 0, &[[10.0, 15.0, 18.0, 20.0]]) >= 1, "verify must count Alternates/trailing as residue");
+    let report = apply(&mut doc, None).unwrap();
+    assert!(report.images_cleared >= 1, "expected rewrite despite zero sample changes: {report:?}");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"LEAK_ALT_CLEAR".len()).any(|w| w == b"LEAK_ALT_CLEAR"), "Alternates image survived zero-change skip");
+    assert!(!bytes.windows(b"LEAK_TRAIL_PAYLOAD".len()).any(|w| w == b"LEAK_TRAIL_PAYLOAD"), "trailing payload survived zero-change skip");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let xo = res.get(b"XObject").and_then(|x| saved.resolve(x).as_dict().cloned()).unwrap_or_default();
+    // Rewritten image (fresh name) must not keep /Alternates.
+    for (_, v) in xo.iter() {
+        let Some(r) = v.as_ref() else { continue };
+        let Object::Stream(s) = &*saved.get(r) else { continue };
+        if s.dict.name(b"Subtype") == Some(b"Image") {
+            assert!(!s.dict.contains(b"Alternates"), "rewritten image kept /Alternates");
+            let decoded = s.decoded().unwrap_or_default();
+            assert_eq!(decoded.len(), 16, "trailing payload not truncated: len={}", decoded.len());
+        }
+    }
+}
+
 #[test]
 fn image_alternatives_and_masks_cannot_keep_redacted_pixels() {
     for extra in ["/Alternates [<< /Image 8 0 R >>]", "/SMask 8 0 R", "/Mask 8 0 R", "/Mask [0 0]"] {

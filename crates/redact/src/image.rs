@@ -81,6 +81,8 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     if data.len() < bytes {
         return None;
     }
+    // Trailing bytes after the sample buffer are only dropped on rewrite; keep the flag before truncate.
+    let has_trailing = data.len() > bytes;
     data.truncate(bytes);
     // Image masks: a sample of 0 paints unless /Decode is [1 0]; cleared samples must not paint.
     let clear_bit = if mask {
@@ -90,6 +92,7 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
         false
     };
     let mut changed = 0usize;
+    let mut touched = false;
     for j in 0..h {
         // Image space has its origin at the bottom left; row 0 is at the top.
         let v0 = 1.0 - (j + 1) as f64 / h as f64;
@@ -107,6 +110,7 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
             if !rects.iter().any(|r| overlaps(*r, pixel_box, 0.0)) {
                 continue;
             }
+            touched = true;
             // `bytes * 8` fits, and every bit index is below it, so this arithmetic can't overflow.
             let start = j * row_bits + i * bits_per_pixel;
             for bit in start..start + bits_per_pixel {
@@ -124,9 +128,15 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
             }
         }
     }
-    // Already blank under the marks (or no intersecting samples): nothing to rewrite. Verify
-    // uses the same path, so a cleared copy must not count as residue.
-    if changed == 0 {
+    // No sample under a mark: leave the original alone (including Alternates outside the mark).
+    if !touched {
+        return Some(None);
+    }
+    // Samples under the mark are already the clear-bit pattern, but rewrite still when the original
+    // keeps recoverable extras that only the rewrite path drops: `/Alternates`, `/DecodeParms`,
+    // or trailing decoded payload past the sample buffer. Verify counts those as residue too.
+    let needs_rewrite = changed > 0 || has_trailing || s.dict.contains(b"Alternates") || s.dict.contains(b"DecodeParms");
+    if !needs_rewrite {
         return Some(None);
     }
     let mut dict = s.dict.clone();
