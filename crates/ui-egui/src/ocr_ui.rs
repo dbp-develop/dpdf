@@ -82,10 +82,12 @@ pub(crate) fn missing_models_notice(language: &str) -> Option<&'static str> {
     }
     if pdfcraft_engine::ocr::available() && language != "en" {
         Some(
-            "Accented Latin recognition isn't installed: its model files are missing. Reinstall dpdf, or set DPDF_MODELS to the folder that holds them.",
+            "Accented Latin recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.",
         )
     } else {
-        Some("Text recognition isn't installed: its model files are missing. Reinstall dpdf, or set DPDF_MODELS to the folder that holds them.")
+        Some(
+            "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.",
+        )
     }
 }
 
@@ -424,5 +426,17 @@ mod tests {
         if pdfcraft_engine::ocr::language_available("de") {
             assert_eq!(missing_models_notice("de"), None);
         }
+    }
+
+    /// `Models::search_dirs` only reads `PDFCRAFT_MODELS` — production copy must name that var.
+    #[test]
+    fn missing_models_notice_names_the_env_var_the_loader_reads() {
+        // Unknown code is never installed, so we always get a notice (Latin path when English models exist).
+        let notice = missing_models_notice("zz_force_missing").expect("unsupported language is not ready");
+        assert!(notice.contains("PDFCRAFT_MODELS"), "{notice}");
+        assert!(!notice.contains("DPDF_"), "{notice}");
+        let production = include_str!("ocr_ui.rs").split("mod tests").next().unwrap_or("");
+        assert!(production.contains("PDFCRAFT_MODELS"));
+        assert!(!production.contains("DPDF_"), "dialog must not advertise an env var the loader ignores");
     }
 }
