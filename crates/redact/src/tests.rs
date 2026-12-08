@@ -2550,6 +2550,129 @@ fn a_hostile_icc_component_count_is_refused_not_multiplied_into_a_crash() {
     }
 }
 
+/// Already-clear samples under a mark must still rewrite when `/PieceInfo` or `/AF` would otherwise
+/// survive (Security r4849128898); document-level `remove_hidden` does not strip XObject private data.
+#[test]
+fn already_clear_image_under_mark_still_drops_pieceinfo_and_af() {
+    let samples = vec![0u8; 16];
+    let mut doc = one_page(
+        b"q 8 0 0 10 10 10 cm /Im Do Q",
+        "/XObject << /Im 7 0 R >>",
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /PieceInfo << /App << /Private (LEAK_IMG_PIECEINFO) >> >> /AF [8 0 R]",
+                samples,
+            ),
+            // Associated file payload referenced from the image /AF array.
+            stream("/Type /EmbeddedFile", b"LEAK_IMG_AF_BYTES!!"),
+        ],
+    );
+    mark(&mut doc, 0, &[[10.0, 15.0, 18.0, 20.0]], "");
+    assert!(under(&mut doc, 0, &[[10.0, 15.0, 18.0, 20.0]]) >= 1, "verify must count PieceInfo/AF as residue");
+    let report = apply(&mut doc, None).unwrap();
+    assert!(report.images_cleared >= 1, "expected rewrite despite zero sample changes: {report:?}");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"LEAK_IMG_PIECEINFO".len()).any(|w| w == b"LEAK_IMG_PIECEINFO"), "image PieceInfo survived zero-change skip");
+    assert!(!bytes.windows(b"LEAK_IMG_AF_BYTES!!".len()).any(|w| w == b"LEAK_IMG_AF_BYTES!!"), "image AF payload survived zero-change skip");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let xo = res.get(b"XObject").and_then(|x| saved.resolve(x).as_dict().cloned()).unwrap_or_default();
+    for (_, v) in xo.iter() {
+        let Some(r) = v.as_ref() else { continue };
+        let Object::Stream(s) = &*saved.get(r) else { continue };
+        if s.dict.name(b"Subtype") == Some(b"Image") {
+            assert!(!s.dict.contains(b"PieceInfo"), "rewritten image kept /PieceInfo");
+            assert!(!s.dict.contains(b"AF"), "rewritten image kept /AF");
+        }
+    }
+}
+
+/// Form rewrite that only changes content must still drop leftover `/PieceInfo` / `/AF` on the
+/// replacement stream dict (Security r4849128898).
+#[test]
+fn rewritten_form_drops_pieceinfo_and_af() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /PieceInfo << /App << /Private (LEAK_FORM_PIECE) >> >> /AF [8 0 R]",
+        b"BT /F1 10 Tf 10 50 Td (SECRETFORMTEXT!) Tj ET",
+    );
+    let mut doc = one_page(b"/Fm1 Do", "/XObject << /Fm1 7 0 R >>", vec![form, stream("/Type /EmbeddedFile", b"LEAK_FORM_AF_FILE!")]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETFORMTEXT!".len()).any(|w| w == b"SECRETFORMTEXT!"), "form text survived");
+    assert!(!bytes.windows(b"LEAK_FORM_PIECE".len()).any(|w| w == b"LEAK_FORM_PIECE"), "form PieceInfo survived rewrite");
+    assert!(!bytes.windows(b"LEAK_FORM_AF_FILE!".len()).any(|w| w == b"LEAK_FORM_AF_FILE!"), "form AF payload survived rewrite");
+}
+
+/// Soft keep for replacement-less names must not spare hard `doom_pattern_entry` cases: a Type 2
+/// shading pattern stays unlinked even when surviving content outside the mark still paints it
+/// (Bugbot r4849129770). Soft-keep-all would leave the secret samples linked.
+#[test]
+fn hard_doomed_type2_pattern_unlinked_despite_soft_keep_path() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETHARDTYPE2");
+    // Under the mark (dooms Type 2) and outside it (still paints /P1 — soft keep would retain).
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn 0 0 100 100 re f q 1 0 0 1 200 200 cm /Pattern cs /P1 scn 0 0 80 80 re f Q",
+        "/Pattern << /P1 7 0 R >>",
+        vec![b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 8 0 R >> >>".to_vec(), func],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETHARDTYPE2".len()).any(|w| w == b"SECRETHARDTYPE2"), "hard-doomed Type 2 stayed linked via soft keep");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))));
+}
+
+/// Soft candidates must carry ownership: mixed fill/stroke same-name maps commit both objects, and
+/// form-local candidates are committed on the form (not discarded via `.map(|_| ())`)
+/// (Bugbot r4849129782).
+#[test]
+fn candidate_pattern_dooms_commit_form_local_and_keep_fill_stroke_ownership() {
+    use crate::sanitize::{Hidden, remove_hidden};
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETCANDFILL!!) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETCANDSTROKE) Tj ET",
+    );
+    // Child paints inherited fill + stroke only under a hidden OC (soft candidates, both channels).
+    let inner = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"/OC /L1 BDC 0 0 100 100 re B EMC");
+    // Outer keeps page fill /P1, selects local stroke /P1, then Dos the child.
+    let outer = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Pattern << /P1 10 0 R >> /XObject << /FmInner 9 0 R >> /Properties << /L1 7 0 R >> >>",
+        b"/Pattern CS /P1 SCN /FmInner Do",
+    );
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Pattern << /P1 8 0 R >> /XObject << /FmOuter 11 0 R >> >> >>".to_vec(),
+        stream("", b"/Pattern cs /P1 scn /FmOuter Do"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /OCG /Name (Secret layer) >>".to_vec(),
+        page_pat,
+        inner,
+        form_pat,
+        outer,
+    ]);
+    remove_hidden(&mut doc, &[Hidden::HiddenLayers]).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        !bytes.windows(b"SECRETCANDFILL!!".len()).any(|w| w == b"SECRETCANDFILL!!"),
+        "inherited fill soft candidate survived (name-only dedupe or missing page commit)"
+    );
+    assert!(
+        !bytes.windows(b"SECRETCANDSTROKE".len()).any(|w| w == b"SECRETCANDSTROKE"),
+        "form-local stroke soft candidate survived (form install discarded removed list)"
+    );
+}
+
 /// Already-clear samples under a mark must still rewrite when `/Metadata` or `/OPI` would otherwise
 /// survive (`changed == 0` is not "nothing to do"); the replacement must not copy those keys.
 #[test]

@@ -127,6 +127,24 @@ pub(crate) struct PatternRewrite {
     pub ownership: PatternOwnership,
 }
 
+/// Soft (candidate) Pattern doom: not yet in [`Output::doomed`]; commit after usage check.
+#[derive(Clone, Debug)]
+pub(crate) struct CandidatePatternDoom {
+    pub name: Vec<u8>,
+    pub entry: Object,
+    pub ownership: PatternOwnership,
+}
+
+/// Drop leftover private COS from a rewritten Form/Pattern/Image stream dictionary.
+/// Document-level sanitize does not strip these on XObjects.
+fn strip_xobject_private_keys(dict: &mut Dict) {
+    dict.remove(b"Length");
+    dict.remove(b"PieceInfo");
+    dict.remove(b"AF");
+    dict.remove(b"Metadata");
+    dict.remove(b"OPI");
+}
+
 /// Pattern colour inherited by a nested form XObject (ISO 32000 form execution).
 ///
 /// Fill and stroke each carry their own resolve map: one channel may still be ISO-inherited from
@@ -189,10 +207,10 @@ pub(crate) struct Output {
     pub inherited_fill_rewrites: Vec<Vec<u8>>,
     /// Pattern names rewritten/doomed against the inherited *stroke* map.
     pub inherited_stroke_rewrites: Vec<Vec<u8>>,
-    /// Inherited Pattern entries that a nested form no longer paints after hidden-layer strip.
-    /// Not in [`Self::doomed`] yet — the holder dooms them only after [`install_patterns`] confirms
-    /// the name is unused on surviving content (shared visible paint must keep the object).
-    pub candidate_pattern_dooms: Vec<(Vec<u8>, Object)>,
+    /// Soft Pattern dooms after hidden-layer strip: holder may still paint the shared object.
+    /// Tagged by ownership; [`install_patterns`] may keep the name when still painted, then
+    /// [`commit_candidate_pattern_dooms`] dooms only names that were actually removed.
+    pub candidate_pattern_dooms: Vec<CandidatePatternDoom>,
     /// Shading resource names this scope dropped (`sh` under a mark). Pruned from `/Shading`,
     /// never from `/XObject` (a shared name must not delete an unrelated image or form).
     pub replaced_shadings: Vec<Vec<u8>>,
@@ -1250,8 +1268,9 @@ fn process_with_paint(
                     // still paint this shared pattern. Bubble a replacement-less name; the holder
                     // dooms/unlinks only after `install_patterns` confirms the name is unused.
                     record_pattern_doom(&mut out, &mut patterns, &name, ownership);
-                    if !out.candidate_pattern_dooms.iter().any(|(n, _)| n == &name) {
-                        out.candidate_pattern_dooms.push((name.clone(), entry));
+                    let entry_ref = entry.as_ref();
+                    if !out.candidate_pattern_dooms.iter().any(|c| c.name == name && c.ownership == ownership && c.entry.as_ref() == entry_ref) {
+                        out.candidate_pattern_dooms.push(CandidatePatternDoom { name: name.clone(), entry, ownership });
                     }
                 }
             }
@@ -1862,10 +1881,42 @@ fn xobject(
             out.vertical |= inner.vertical;
             out.doomed.extend_from_slice(&inner.doomed);
             out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
-            // Soft inherited dooms: bubble candidates so the holder can commit after usage check.
-            for (name, entry) in inner.candidate_pattern_dooms {
-                if !out.candidate_pattern_dooms.iter().any(|(n, _)| n == &name) {
-                    out.candidate_pattern_dooms.push((name, entry));
+
+            // Soft candidates that target this form's local map — commit after form install.
+            // Mirror pattern-rewrite bubbling: only `Local` ownership installs on the form;
+            // `Inherited*` that resolved against our local map bubble as `Local` on `out` so the
+            // parent form's Do handler (not this nested dict) commits them.
+            let mut form_candidate_dooms: Vec<CandidatePatternDoom> = Vec::new();
+            let push_candidate = |into: &mut Vec<CandidatePatternDoom>, c: CandidatePatternDoom| {
+                let c_ref = c.entry.as_ref();
+                if !into.iter().any(|e| e.name == c.name && e.ownership == c.ownership && e.entry.as_ref() == c_ref) {
+                    into.push(c);
+                }
+            };
+            for c in inner.candidate_pattern_dooms {
+                match c.ownership {
+                    PatternOwnership::Local => {
+                        if form_has_own_resources {
+                            push_candidate(&mut form_candidate_dooms, c);
+                        } else {
+                            push_candidate(&mut out.candidate_pattern_dooms, c);
+                        }
+                    }
+                    PatternOwnership::InheritedFill | PatternOwnership::InheritedStroke => {
+                        let to_our_caller = match c.ownership {
+                            PatternOwnership::InheritedFill => fill_targets_our_caller,
+                            PatternOwnership::InheritedStroke => stroke_targets_our_caller,
+                            PatternOwnership::Local => false,
+                        };
+                        if to_our_caller {
+                            push_candidate(&mut out.candidate_pattern_dooms, c);
+                        } else {
+                            push_candidate(
+                                &mut out.candidate_pattern_dooms,
+                                CandidatePatternDoom { name: c.name, entry: c.entry, ownership: PatternOwnership::Local },
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1990,12 +2041,13 @@ fn xobject(
                 && inner.replaced.is_empty()
                 && form_pattern_replacements.is_empty()
                 && form_replaced_patterns.is_empty()
+                && form_candidate_dooms.is_empty()
                 && inner.replaced_shadings.is_empty()
             {
                 return None;
             }
             let mut dict = s.dict.clone();
-            dict.remove(b"Length");
+            strip_xobject_private_keys(&mut dict);
             let mut cleaned_res = res.clone();
             // Install rewritten nested forms before finding live property names: a new form may
             // still inherit its caller's resources, and its new Do name must resolve here.
@@ -2009,16 +2061,21 @@ fn xobject(
                 }
                 cleaned_res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
+            for c in &form_candidate_dooms {
+                push_form_replaced(&mut form_replaced_patterns, &c.name);
+            }
             if !form_pattern_replacements.is_empty() || !form_replaced_patterns.is_empty() {
                 let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
                 // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
                 // Never install inherited (caller-map) rewrites onto the form-local Pattern dict.
                 let pattern_content: &[Vec<u8>] = new_data.as_slice();
-                if let Err(error) =
-                    install_patterns(doc, &mut pat, &form_pattern_replacements, &form_replaced_patterns, &cleaned_res, pattern_content).map(|_| ())
-                {
-                    out.error = Some(error);
-                    return None;
+                let soft: Vec<Vec<u8>> = form_candidate_dooms.iter().map(|c| c.name.clone()).collect();
+                match install_patterns(doc, &mut pat, &form_pattern_replacements, &form_replaced_patterns, &cleaned_res, pattern_content, &soft) {
+                    Ok(removed) => commit_candidate_pattern_dooms(doc, &form_candidate_dooms, &removed, &mut out.doomed),
+                    Err(error) => {
+                        out.error = Some(error);
+                        return None;
+                    }
                 }
                 if pat.is_empty() {
                     cleaned_res.remove(b"Pattern");
@@ -2074,8 +2131,9 @@ fn xobject(
 /// Install cleaned pattern replacements that surviving content still paints with, and drop
 /// doomed names even if `scn`/`SCN` still lingers in content that no longer paints anything.
 ///
-/// Returns Pattern names that were removed without a cleaned replacement (candidate dooms the
-/// holder may now commit). Replacement-less names that are still painted are kept.
+/// `soft_unreplaced` names are soft candidate dooms: kept while still painted. Other
+/// replacement-less names are hard dooms (`doom_pattern_entry`) and are always removed.
+/// Returns soft names that were removed (for [`commit_candidate_pattern_dooms`]).
 pub(crate) fn install_patterns(
     doc: &Document,
     pat: &mut Dict,
@@ -2083,45 +2141,51 @@ pub(crate) fn install_patterns(
     replaced: &[Vec<u8>],
     resources: &Dict,
     content: &[Vec<u8>],
+    soft_unreplaced: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, CosError> {
-    let mut removed_unreplaced = Vec::new();
+    let mut removed_soft = Vec::new();
     for n in replaced {
         let replacement = patterns.iter().find(|(name, _)| name == n).map(|(_, r)| *r);
+        let soft = soft_unreplaced.iter().any(|s| s == n);
         // Full `/Resources` (not only `/XObject`): named ColorSpace and Form lookups need it.
         let used = content_uses_pattern(doc, content, resources, n, 0);
-        match (replacement, used) {
-            // Soft/candidate doom from a nested form: only drop when the holder no longer paints it.
-            (None, Some(true)) => {}
-            (None, Some(false)) => {
+        match (replacement, used, soft) {
+            // Soft candidate: keep while surviving content still paints the name.
+            (None, Some(true), true) => {}
+            (None, Some(false), true) => {
                 pat.remove(n);
-                if !removed_unreplaced.iter().any(|r| r == n) {
-                    removed_unreplaced.push(n.clone());
+                if !removed_soft.iter().any(|r| r == n) {
+                    removed_soft.push(n.clone());
                 }
             }
-            (Some(replacement), Some(true)) => {
-                pat.set(n.clone(), Object::Ref(replacement));
-            }
-            (Some(_), Some(false)) => {
+            // Hard doom (Type 2 / undecodable / depth-capped / local strip): always unlink.
+            (None, Some(_), false) => {
                 pat.remove(n);
             }
-            (_, None) => {
+            (Some(replacement), Some(true), _) => {
+                pat.set(n.clone(), Object::Ref(replacement));
+            }
+            (Some(_), Some(false), _) => {
+                pat.remove(n);
+            }
+            (_, None, _) => {
                 return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared pattern resources".into() });
             }
         }
     }
-    Ok(removed_unreplaced)
+    Ok(removed_soft)
 }
 
-/// Commit [`Output::candidate_pattern_dooms`] whose names were removed by [`install_patterns`].
+/// Commit soft [`CandidatePatternDoom`] entries whose names were removed by [`install_patterns`].
 pub(crate) fn commit_candidate_pattern_dooms(
     doc: &Document,
-    candidates: &[(Vec<u8>, Object)],
-    removed_unreplaced: &[Vec<u8>],
+    candidates: &[CandidatePatternDoom],
+    removed_soft: &[Vec<u8>],
     doomed: &mut Vec<ObjRef>,
 ) {
-    for (name, entry) in candidates {
-        if removed_unreplaced.iter().any(|n| n == name) {
-            doom_paint_value(doc, entry, doomed);
+    for c in candidates {
+        if removed_soft.iter().any(|n| n == &c.name) {
+            doom_paint_value(doc, &c.entry, doomed);
         }
     }
 }
@@ -2296,7 +2360,7 @@ fn rewrite_pattern(
     }
     let new_data = inner.streams.into_iter().next().flatten().unwrap_or_default();
     let mut dict = stream_dict;
-    dict.remove(b"Length");
+    strip_xobject_private_keys(&mut dict);
     let mut cleaned_res = res.clone();
     if !inner.xobjects.is_empty() || !inner.replaced.is_empty() {
         let mut xo = res_dict(doc, &cleaned_res, b"XObject");
@@ -2311,7 +2375,7 @@ fn rewrite_pattern(
         // Tiling patterns do not inherit colour; all nested rewrites are local to the cell.
         let nested: Vec<(Vec<u8>, ObjRef)> = inner.patterns.iter().map(|p| (p.name.clone(), p.obj)).collect();
         if let Err(error) =
-            install_patterns(doc, &mut pat, &nested, &inner.replaced_patterns, &cleaned_res, std::slice::from_ref(&new_data)).map(|_| ())
+            install_patterns(doc, &mut pat, &nested, &inner.replaced_patterns, &cleaned_res, std::slice::from_ref(&new_data), &[]).map(|_| ())
         {
             out.error = Some(error);
             return;
