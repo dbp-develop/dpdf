@@ -60,12 +60,17 @@ struct Gs {
     fill_pattern_name: Option<Vec<u8>>,
     /// Pattern resource name for stroke (`SCN`), when `stroke_pattern`.
     stroke_pattern_name: Option<Vec<u8>>,
+    /// Fill Pattern colour was inherited from the caller (ISO form execution); resolve the name
+    /// against the caller's `/Pattern` map even when the form defines the same name locally.
+    fill_from_caller: bool,
+    /// Stroke Pattern colour was inherited from the caller.
+    stroke_from_caller: bool,
 }
 
 /// Pattern colour inherited by a nested form XObject (ISO 32000 form execution).
 ///
-/// Colour names resolve against the caller's `/Pattern` map when the form already has its own
-/// `/Resources` without a `/Pattern` entry (forms do not inherit resource dictionaries).
+/// Inherited colour keeps the caller's current paint; a form-local `/Pattern` entry that happens
+/// to reuse the same name must not shadow that paint for rewrite/verify.
 #[derive(Clone, Default)]
 struct InheritedPaint {
     fill_pattern: bool,
@@ -105,6 +110,10 @@ pub(crate) struct Output {
     /// entry in [`Self::patterns`] were doomed (Type 2 / unreadable / depth-capped) and must be
     /// removed even when `scn`/`SCN` still names them.
     pub replaced_patterns: Vec<Vec<u8>>,
+    /// Subset of [`Self::replaced_patterns`] / [`Self::patterns`] that rewrote the *caller's*
+    /// Pattern colour (inherited into a form that may define the same name locally). Always
+    /// bubbled to the caller even when the form has a local entry of that name.
+    pub inherited_pattern_rewrites: Vec<Vec<u8>>,
     /// Shading resource names this scope dropped (`sh` under a mark). Pruned from `/Shading`,
     /// never from `/XObject` (a shared name must not delete an unrelated image or form).
     pub replaced_shadings: Vec<Vec<u8>>,
@@ -343,21 +352,58 @@ struct PatternScan {
 
 /// Whether colour operators in this content stream select names from the holder resource dict
 /// (`content_uses_pattern`'s `resources`) or from a nested form's own `/Resources`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PatternNameScope {
     Holder,
     Foreign,
 }
 
-fn content_uses_pattern(
-    doc: &Document,
-    content: &[Vec<u8>],
-    resources: &Dict,
-    name: &[u8],
-    depth: usize,
-    seen: &mut HashSet<ObjRef>,
-) -> Option<bool> {
-    content_uses_pattern_state(doc, content, resources, name, depth, seen, PatternScan::default(), PatternNameScope::Holder)
+/// Memo key for scanning a form under a particular Pattern colour / scope state. Sibling `Do`s of
+/// the same form with different colour state must re-scan; identical state must not (DAG fan-out).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PatternVisitKey {
+    obj: ObjRef,
+    fill_pattern: bool,
+    stroke_pattern: bool,
+    fill_name: Option<Vec<u8>>,
+    stroke_name: Option<Vec<u8>>,
+    fill_holder: bool,
+    stroke_holder: bool,
+    render_mode: i64,
+    name_scope: PatternNameScope,
+}
+
+impl PatternVisitKey {
+    fn new(obj: ObjRef, gs: &PatternScan, name_scope: PatternNameScope) -> Self {
+        Self {
+            obj,
+            fill_pattern: gs.fill_pattern,
+            stroke_pattern: gs.stroke_pattern,
+            fill_name: gs.fill_name.clone(),
+            stroke_name: gs.stroke_name.clone(),
+            fill_holder: gs.fill_holder,
+            stroke_holder: gs.stroke_holder,
+            render_mode: gs.render_mode,
+            name_scope,
+        }
+    }
+}
+
+/// Cycle path plus memo of completed `(ObjRef, pattern-state)` visits for `content_uses_pattern`.
+#[derive(Default)]
+struct PatternUseScan {
+    /// Objects currently on the recursion stack (cycle guard).
+    path: HashSet<ObjRef>,
+    /// Completed scans: `true` = form paints the queried holder name under that state.
+    memo: HashMap<PatternVisitKey, bool>,
+}
+
+/// Bound on distinct `(ObjRef, pattern-state)` visits so a hostile form DAG cannot explode work.
+const MAX_PATTERN_VISITS: usize = 4096;
+
+fn content_uses_pattern(doc: &Document, content: &[Vec<u8>], resources: &Dict, name: &[u8], depth: usize) -> Option<bool> {
+    let mut scan = PatternUseScan::default();
+    content_uses_pattern_state(doc, content, resources, name, depth, &mut scan, PatternScan::default(), PatternNameScope::Holder)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,7 +413,7 @@ fn content_uses_pattern_state(
     resources: &Dict,
     name: &[u8],
     depth: usize,
-    seen: &mut HashSet<ObjRef>,
+    scan: &mut PatternUseScan,
     mut gs: PatternScan,
     name_scope: PatternNameScope,
 ) -> Option<bool> {
@@ -459,27 +505,50 @@ fn content_uses_pattern_state(
                 let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
                 let obj = doc.get(r);
                 let Object::Stream(s) = &*obj else { continue };
-                if s.dict.name(b"Subtype") != Some(b"Form") || !seen.insert(r) {
+                if s.dict.name(b"Subtype") != Some(b"Form") {
+                    continue;
+                }
+                // Cycle: the same form already on this recursion path.
+                if !scan.path.insert(r) {
                     continue;
                 }
                 if depth >= MAX_DEPTH {
-                    seen.remove(&r);
+                    scan.path.remove(&r);
+                    return None;
+                }
+                // Forms inherit Pattern colour; a form with its own `/Resources` selects Pattern
+                // names against that dict (Foreign). Resource-less children keep the parent's
+                // scope — they inherit the foreign form's Resources, so scn must stay Foreign.
+                let form_has_own = s.dict.contains(b"Resources");
+                let form_res = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_else(|| resources.clone());
+                let child_scope = if form_has_own { PatternNameScope::Foreign } else { name_scope };
+                // Memo by the scope the form body will use, plus Pattern colour state at entry.
+                let key = PatternVisitKey::new(r, &gs, child_scope);
+                if let Some(&cached) = scan.memo.get(&key) {
+                    scan.path.remove(&r);
+                    if cached {
+                        return Some(true);
+                    }
+                    continue;
+                }
+                if scan.memo.len() >= MAX_PATTERN_VISITS {
+                    scan.path.remove(&r);
                     return None;
                 }
                 let Ok(data) = s.decoded() else {
-                    seen.remove(&r);
+                    scan.path.remove(&r);
                     return None;
                 };
-                // Forms inherit Pattern colour; a form with its own /Resources selects Pattern
-                // names against that dict (Foreign), while inherited colour stays holder-owned.
-                let form_has_own = s.dict.contains(b"Resources");
-                let form_res = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_else(|| resources.clone());
-                let child_scope = if form_has_own { PatternNameScope::Foreign } else { PatternNameScope::Holder };
-                let used = content_uses_pattern_state(doc, std::slice::from_ref(&data), &form_res, name, depth + 1, seen, gs.clone(), child_scope);
-                seen.remove(&r);
+                let used = content_uses_pattern_state(doc, std::slice::from_ref(&data), &form_res, name, depth + 1, scan, gs.clone(), child_scope);
+                scan.path.remove(&r);
                 match used {
-                    Some(false) => {}
-                    other => return other,
+                    Some(v) => {
+                        scan.memo.insert(key, v);
+                        if v {
+                            return Some(true);
+                        }
+                    }
+                    None => return None,
                 }
             }
             _ => {}
@@ -583,7 +652,7 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
         for n in &pattern_names {
             let mut used = Some(false);
             for content in &contents {
-                used = content_uses_pattern(doc, content, &res, n, 0, &mut HashSet::new());
+                used = content_uses_pattern(doc, content, &res, n, 0);
                 if used != Some(false) {
                     break;
                 }
@@ -763,7 +832,7 @@ fn prune_unused_doomed_entries(doc: &Document, res: &mut Dict, doomed: &HashSet<
     let doomed_patterns: Vec<Vec<u8>> =
         patterns.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
     for name in doomed_patterns {
-        match content_uses_pattern(doc, content, res, &name, 0, &mut HashSet::new()) {
+        match content_uses_pattern(doc, content, res, &name, 0) {
             Some(true) => {}
             Some(false) => {
                 patterns.remove(&name);
@@ -926,6 +995,9 @@ fn process_with_paint(
         rise: 0.0,
         fill_pattern: inherit.fill_pattern,
         stroke_pattern: inherit.stroke_pattern,
+        // Inherited Pattern colour resolves against the caller map until the form reselects colour.
+        fill_from_caller: inherit.fill_pattern && inherit.fill_pattern_name.is_some(),
+        stroke_from_caller: inherit.stroke_pattern && inherit.stroke_pattern_name.is_some(),
         fill_pattern_name: inherit.fill_pattern_name,
         stroke_pattern_name: inherit.stroke_pattern_name,
     };
@@ -934,8 +1006,10 @@ fn process_with_paint(
     let fonts_res = res_dict(doc, resources, b"Font");
     let mut xobjects = res_dict(doc, resources, b"XObject");
     let mut patterns = res_dict(doc, resources, b"Pattern");
-    // A form with its own `/Resources` does not inherit the page `/Pattern` map, but inherited
-    // Pattern colour still names entries from the caller. Make those resolvable for rewrite/verify.
+    // Caller `/Pattern` map for inherited colour. Also merge names the form does not define so
+    // resource-less-style lookups work; a form-local same name must not override inherited paint
+    // (see `fill_from_caller` / `rewrite_pattern`).
+    let caller_patterns = inherit.patterns.clone();
     for (name, value) in inherit.patterns.iter() {
         if !patterns.contains(name) {
             patterns.set(name.to_vec(), value.clone());
@@ -1044,13 +1118,13 @@ fn process_with_paint(
                         && gs.fill_pattern
                         && let Some(name) = gs.fill_pattern_name.clone()
                     {
-                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &caller_patterns, gs.fill_from_caller, &mut out);
                     }
                     if stroke
                         && gs.stroke_pattern
                         && let Some(name) = gs.stroke_pattern_name.clone()
                     {
-                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &caller_patterns, gs.stroke_from_caller, &mut out);
                     }
                 }
                 let hit = scope.mode == Mode::Apply && paint_hit;
@@ -1189,10 +1263,10 @@ fn process_with_paint(
                     let fill_pattern_text = matches!(gs.render_mode, 0 | 2 | 4 | 6) && gs.fill_pattern;
                     let stroke_pattern_text = matches!(gs.render_mode, 1 | 2 | 5 | 6) && gs.stroke_pattern;
                     if fill_pattern_text && let Some(name) = gs.fill_pattern_name.clone() {
-                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &caller_patterns, gs.fill_from_caller, &mut out);
                     }
                     if stroke_pattern_text && let Some(name) = gs.stroke_pattern_name.clone() {
-                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &mut out);
+                        rewrite_pattern(doc, scope, &name, &gs, resources, &mut patterns, &caller_patterns, gs.stroke_from_caller, &mut out);
                     }
                     if scope.mode == Mode::Verify {
                         out.residue += removed;
@@ -1254,29 +1328,36 @@ fn process_with_paint(
                         gs.stroke_pattern = pattern;
                         if !pattern {
                             gs.stroke_pattern_name = None;
+                            gs.stroke_from_caller = false;
                         }
                     } else {
                         gs.fill_pattern = pattern;
                         if !pattern {
                             gs.fill_pattern_name = None;
+                            gs.fill_from_caller = false;
                         }
                     }
                 }
                 b"SCN" | b"scn" if (o == b"SCN" && gs.stroke_pattern) || (o == b"scn" && gs.fill_pattern) => {
                     let name = op.operands.iter().rev().find_map(Object::as_name).map(|n| n.to_vec());
+                    // Local colour selection resolves against this scope's resources, not the caller.
                     if o == b"SCN" {
                         gs.stroke_pattern_name = name;
+                        gs.stroke_from_caller = false;
                     } else {
                         gs.fill_pattern_name = name;
+                        gs.fill_from_caller = false;
                     }
                 }
                 b"G" | b"RG" | b"K" => {
                     gs.stroke_pattern = false;
                     gs.stroke_pattern_name = None;
+                    gs.stroke_from_caller = false;
                 }
                 b"g" | b"rg" | b"k" => {
                     gs.fill_pattern = false;
                     gs.fill_pattern_name = None;
+                    gs.fill_from_caller = false;
                 }
                 b"Do" => {
                     if let Some(new) = xobject(doc, scope, &op, &gs, resources, &mut xobjects, &patterns, &mut out) {
@@ -1553,7 +1634,9 @@ fn xobject(
             out.vertical |= inner.vertical;
             out.doomed.extend_from_slice(&inner.doomed);
             // Bubble Pattern/Shading rewrites into the caller only when they refer to the caller's
-            // maps. A form with its own /Resources may reuse names like /P1 for unrelated entries.
+            // maps. A form with its own /Resources may reuse names like /P1 for unrelated entries —
+            // except inherited Pattern colour rewrites, which always target the caller's paint.
+            let inherited: HashSet<&[u8]> = inner.inherited_pattern_rewrites.iter().map(Vec::as_slice).collect();
             match &form_local_patterns {
                 None => {
                     out.patterns.extend(inner.patterns.iter().cloned());
@@ -1561,10 +1644,23 @@ fn xobject(
                     out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
                 }
                 Some(local) => {
-                    out.patterns.extend(inner.patterns.iter().filter(|(n, _)| !local.contains(n) && patterns.contains(n)).cloned());
-                    out.replaced_patterns.extend(inner.replaced_patterns.iter().filter(|n| !local.contains(*n) && patterns.contains(n)).cloned());
+                    out.patterns.extend(
+                        inner
+                            .patterns
+                            .iter()
+                            .filter(|(n, _)| inherited.contains(n.as_slice()) || (!local.contains(n) && patterns.contains(n)))
+                            .cloned(),
+                    );
+                    out.replaced_patterns.extend(
+                        inner
+                            .replaced_patterns
+                            .iter()
+                            .filter(|n| inherited.contains(n.as_slice()) || (!local.contains(*n) && patterns.contains(n)))
+                            .cloned(),
+                    );
                 }
             }
+            out.inherited_pattern_rewrites.extend(inner.inherited_pattern_rewrites.iter().cloned());
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
@@ -1668,7 +1764,7 @@ pub(crate) fn install_patterns(
     for n in replaced {
         let replacement = patterns.iter().find(|(name, _)| name == n).map(|(_, r)| *r);
         // Full `/Resources` (not only `/XObject`): named ColorSpace and Form lookups need it.
-        let used = content_uses_pattern(doc, content, resources, n, 0, &mut HashSet::new());
+        let used = content_uses_pattern(doc, content, resources, n, 0);
         let Some(replacement) = replacement else {
             pat.remove(n);
             continue;
@@ -1763,11 +1859,27 @@ fn is_pattern_color_space(doc: &Document, op: &Op, color_spaces: &Dict) -> bool 
 /// cell is treated as under the mark so tiled secrets cannot survive in any cell that paints
 /// into a redaction region. PatternType 2 (shading patterns), direct dictionaries, and
 /// unreadable streams are doomed (or counted in verify).
-fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &Gs, resources: &Dict, patterns: &mut Dict, out: &mut Output) {
+///
+/// When `from_caller` is set, the name resolves against `caller_patterns` (inherited ISO form
+/// colour) so a form-local entry of the same name cannot shadow the page-selected paint.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_pattern(
+    doc: &mut Document,
+    scope: &mut Scope<'_>,
+    name: &[u8],
+    gs: &Gs,
+    resources: &Dict,
+    patterns: &mut Dict,
+    caller_patterns: &Dict,
+    from_caller: bool,
+    out: &mut Output,
+) {
     if out.replaced_patterns.iter().any(|n| n == name) || out.patterns.iter().any(|(n, _)| n == name) {
         return;
     }
-    let Some(entry) = patterns.get(name).cloned() else { return };
+    let Some(entry) = (if from_caller { caller_patterns.get(name) } else { patterns.get(name) }).cloned() else {
+        return;
+    };
 
     // Direct PatternType 2 dict / non-stream: doom nested functions and drop the entry.
     let (original_ref, stream_dict, data) = match &entry {
@@ -1777,23 +1889,23 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
                 Object::Stream(s) => {
                     let pattern_type = s.dict.int(b"PatternType").unwrap_or(0);
                     if pattern_type != 1 {
-                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry, from_caller);
                         return;
                     }
                     if scope.depth >= MAX_DEPTH {
-                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry, from_caller);
                         return;
                     }
                     match s.decoded() {
                         Ok(d) => (Some(*r), s.dict.clone(), d),
                         Err(_) => {
-                            doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                            doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry, from_caller);
                             return;
                         }
                     }
                 }
                 Object::Dict(_) => {
-                    doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                    doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry, from_caller);
                     return;
                 }
                 _ => return,
@@ -1802,19 +1914,19 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
         Object::Stream(s) => {
             let pattern_type = s.dict.int(b"PatternType").unwrap_or(0);
             if pattern_type != 1 || scope.depth >= MAX_DEPTH {
-                doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
+                doom_pattern_entry(doc, scope, name, patterns, out, None, &entry, from_caller);
                 return;
             }
             match s.decoded() {
                 Ok(d) => (None, s.dict.clone(), d),
                 Err(_) => {
-                    doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
+                    doom_pattern_entry(doc, scope, name, patterns, out, None, &entry, from_caller);
                     return;
                 }
             }
         }
         Object::Dict(_) => {
-            doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
+            doom_pattern_entry(doc, scope, name, patterns, out, None, &entry, from_caller);
             return;
         }
         _ => return,
@@ -1876,19 +1988,37 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
             cleaned_res.set(b"Shading".to_vec(), Object::Dict(sh));
         }
     }
+    // Same as form rewrite: drop unused /Properties (ActualText/Alt/E/T) after content cleanup.
+    match prune_properties(doc, &mut cleaned_res, std::slice::from_ref(&new_data)) {
+        Ok(retired) => out.retired_properties.extend(retired),
+        Err(error) => {
+            out.error = Some(error);
+            return;
+        }
+    }
     if cleaned_res != res {
         dict.set(b"Resources".to_vec(), Object::Dict(cleaned_res));
     }
     let nr = doc.add(Object::Stream(Stream::flate(dict, &new_data)));
-    patterns.set(name.to_vec(), Object::Ref(nr));
-    out.patterns.push((name.to_vec(), nr));
-    out.replaced_patterns.push(name.to_vec());
     if let Some(r) = original_ref {
+        let (changed, empty) = tags::touched(doc, &res, &data, &new_data);
+        out.tag_changes.push((r, nr, changed, empty));
         out.doomed.push(r);
+    }
+    if from_caller {
+        // Install on the caller's map via bubbled Output; do not overwrite a form-local same name.
+        out.patterns.push((name.to_vec(), nr));
+        out.replaced_patterns.push(name.to_vec());
+        out.inherited_pattern_rewrites.push(name.to_vec());
+    } else {
+        patterns.set(name.to_vec(), Object::Ref(nr));
+        out.patterns.push((name.to_vec(), nr));
+        out.replaced_patterns.push(name.to_vec());
     }
     scope.report.forms_rewritten = scope.report.forms_rewritten.saturating_add(1);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn doom_pattern_entry(
     doc: &Document,
     scope: &mut Scope<'_>,
@@ -1897,6 +2027,7 @@ fn doom_pattern_entry(
     out: &mut Output,
     original_ref: Option<ObjRef>,
     entry: &Object,
+    from_caller: bool,
 ) {
     if scope.mode == Mode::Verify {
         out.residue += 1;
@@ -1909,7 +2040,11 @@ fn doom_pattern_entry(
         out.doomed.push(r);
     }
     out.replaced_patterns.push(name.to_vec());
-    patterns.remove(name);
+    if from_caller {
+        out.inherited_pattern_rewrites.push(name.to_vec());
+    } else {
+        patterns.remove(name);
+    }
 }
 
 /// Remove marked-content blocks of hidden layers (`/OC /name BDC … EMC`, nested blocks

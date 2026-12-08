@@ -450,6 +450,125 @@ fn form_with_own_resources_inherits_page_pattern_colour() {
     );
 }
 
+/// Inherited page Pattern colour must not be shadowed by a form-local `/Pattern` entry of the
+/// same name when the form only paints with the inherited colour.
+#[test]
+fn inherited_pattern_colour_ignores_form_local_name_shadow() {
+    let page_func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETPAGESHADOW");
+    let form_func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SAFEFORMSHADOW!!");
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Pattern << /P1 10 0 R >> >>", b"0 0 300 300 re f");
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn /Fm1 Do",
+        "/Pattern << /P1 7 0 R >> /XObject << /Fm1 8 0 R >>",
+        vec![
+            b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 9 0 R >> >>".to_vec(),
+            form,
+            page_func,
+            b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 11 0 R >> >>".to_vec(),
+            form_func,
+        ],
+    );
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1, "verify must count the page Pattern under inherited paint");
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        !bytes.windows(b"SECRETPAGESHADOW".len()).any(|w| w == b"SECRETPAGESHADOW"),
+        "page Pattern samples survived behind a form-local /P1 shadow"
+    );
+}
+
+/// A resource-less form under a form that has its own `/Resources` must keep Foreign name scope:
+/// its `/P1 scn` selects the outer form's Pattern, not the caller's doomed `/P1`.
+#[test]
+fn resource_less_child_under_foreign_form_preserves_name_scope() {
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETFOREIGN!!) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SAFEFOREIGNCHILD) Tj ET",
+    );
+    // Inner has no /Resources; selects /P1 against the outer form's Pattern map.
+    let inner = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"/Pattern cs /P1 scn 0 0 100 100 re f");
+    let outer = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Pattern << /P1 10 0 R >> /XObject << /FmInner 9 0 R >> >>",
+        b"/FmInner Do",
+    );
+    let mut doc = one_page(
+        // Form is drawn outside the mark so only the page Pattern is under redaction; the child's
+        // `/P1 scn` must not keep the caller's cleaned `/P1` linked via a Holder scope reset.
+        b"/Pattern cs /P1 scn 0 0 50 50 re f q 1 0 0 1 200 200 cm /FmOuter Do Q",
+        "/Pattern << /P1 7 0 R >> /XObject << /FmOuter 8 0 R >>",
+        // 7 page Pattern, 8 outer, 9 inner, 10 form Pattern
+        vec![page_pat, outer, inner, form_pat],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 50.0, 50.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETFOREIGN!!".len()).any(|w| w == b"SECRETFOREIGN!!"), "caller Pattern cell text survived");
+    assert!(bytes.windows(b"SAFEFOREIGNCHILD".len()).any(|w| w == b"SAFEFOREIGNCHILD"), "outer form Pattern was wrongly unlinked");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_none_or(|d| !d.contains(b"P1")), "caller /P1 kept by resource-less child under Foreign parent: {pat:?}");
+}
+
+/// Nested form DAGs that `Do` the same child many times under one Pattern state must not explode
+/// the usage scan; memoize by `(ObjRef, pattern-state)` and still unlink a doomed unused pattern.
+#[test]
+fn nested_form_dag_pattern_scan_stays_bounded() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETDAGBOUND) Tj ET",
+    );
+    // F0..F8: each invokes the next twice (binary fan-out). Leaf is empty. Without memo this is
+    // 2^8 leaf visits; with `(ObjRef, state)` memo it is O(depth). Forms never paint the pattern.
+    let leaf = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"q Q");
+    let mut extras: Vec<Vec<u8>> = vec![pattern];
+    // Obj nums: 7=pattern, 8=F0, 9=F1, … 16=F8(leaf)
+    for i in 0..8 {
+        let next = 9 + i;
+        extras
+            .push(stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /N {next} 0 R >> >>"), b"/N Do /N Do"));
+    }
+    extras.push(leaf);
+    let xo = (0..9).map(|i| format!("/F{i} {} 0 R", 8 + i)).collect::<Vec<_>>().join(" ");
+    let mut doc = one_page(b"/Pattern cs /P1 scn 0 0 40 40 re f /F0 Do", &format!("/Pattern << /P1 7 0 R >> /XObject << {xo} >>"), extras);
+    mark(&mut doc, 0, &[[0.0, 0.0, 40.0, 40.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETDAGBOUND".len()).any(|w| w == b"SECRETDAGBOUND"), "pattern survived; DAG scan fail-closed or leaked");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_none_or(|d| !d.contains(b"P1")), "unused pattern kept after bounded DAG scan: {pat:?}");
+}
+
+/// ActualText on a tiling pattern's `/Properties` must not survive when the marked content is
+/// stripped under a mark (same prune_properties path as form rewrite).
+#[test]
+fn tiling_pattern_properties_lose_replacement_text_under_a_mark() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> /Properties << /P0 8 0 R >> >>",
+        b"/Span /P0 BDC BT /F1 10 Tf 10 10 Td (SECRET) Tj ET EMC",
+    );
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn 0 0 300 300 re f",
+        "/Pattern << /P1 7 0 R >>",
+        vec![pattern, b"<< /ActualText (LEAK_PATTERN_PROP) /Alt (LEAK_ALT) /E (LEAK_E) /T (LEAK_T) >>".to_vec()],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"LEAK_PATTERN_PROP".len()).any(|w| w == b"LEAK_PATTERN_PROP"), "pattern ActualText survived");
+    assert!(!bytes.windows(b"LEAK_ALT".len()).any(|w| w == b"LEAK_ALT"), "pattern Alt survived");
+    assert!(!bytes.windows(b"SECRET".len()).any(|w| w == b"SECRET"), "pattern text survived");
+}
+
 /// A form's own `/Pattern /P1` must not keep the caller's doomed `/P1` linked after redaction.
 #[test]
 fn form_local_pattern_name_does_not_keep_caller_doomed_pattern() {
@@ -516,8 +635,8 @@ fn form_drawn_again_under_pattern_colour_is_detected() {
         "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
         b"BT /F1 10 Tf 10 10 Td (SECRETWICEFORM) Tj ET",
     );
-    // Form paint sits outside the mark so both Dos keep the same form object; `seen` must pop
-    // so the second draw (under Pattern colour) is scanned after the first (without).
+    // Form paint sits outside the mark so both Dos keep the same form object; memo keys on
+    // pattern-state so the second draw (under Pattern colour) is scanned after the first (without).
     let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300]", b"250 250 20 20 re f");
     let mut doc = one_page(
         b"/Fm1 Do /Pattern cs /P1 scn /Fm1 Do /Pattern cs /P1 scn 0 0 40 40 re f",
