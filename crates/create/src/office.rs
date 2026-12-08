@@ -326,7 +326,8 @@ fn wait_with_timeout(child: &mut std::process::Child, limit: Duration) -> Result
     }
 }
 
-/// Rewrite a ZIP Office package without external targets. `None` if it is not a usable ZIP.
+/// Rewrite a ZIP Office package without external targets.
+/// `None` if it is not a usable ZIP, or if scrubbing cannot guarantee safety (fail closed).
 fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
     let entries = read_zip(bytes);
     if entries.is_empty() {
@@ -342,26 +343,60 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
         } else {
             entry.data
         };
+        // Fail closed: refuse the LibreOffice path if a residual escape survives scrubbing.
+        if (name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf"))
+            && package_text_still_dangerous(&String::from_utf8_lossy(&data))
+        {
+            return None;
+        }
         cleaned.push(Entry { name: entry.name, data });
     }
     Some(write_zip_store(&cleaned))
 }
 
+/// True when scrubbed XML/rels still look able to reach outside the package.
+fn package_text_still_dangerous(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("file:") || lower.contains("smb:") || lower.contains("targetmode=\"external\"") || lower.contains("targetmode='external'") {
+        return true;
+    }
+    // Absolute or parent-segment href/Target values that escaped the attribute scrubber.
+    for key in ["href=", "target=", "xlink:href="] {
+        let mut rest = lower.as_str();
+        while let Some(at) = rest.find(key) {
+            let after = rest.get(at + key.len()..).unwrap_or_default();
+            let quote = after.chars().next();
+            if quote != Some('"') && quote != Some('\'') {
+                rest = after;
+                continue;
+            }
+            let q = quote.unwrap_or('"');
+            let body = after.get(1..).unwrap_or_default();
+            let Some(end) = body.find(q) else {
+                return true;
+            };
+            let value = body.get(..end).unwrap_or_default();
+            if filesystem_url(value) || target_is_external(value) {
+                return true;
+            }
+            rest = body.get(end + 1..).unwrap_or_default();
+        }
+    }
+    false
+}
+
 fn scrub_rels_xml(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(start) = rest.find("<Relationship ") {
+    while let Some(start) = find_relationship_element_start(rest) {
         out.push_str(rest.get(..start).unwrap_or_default());
         let from = rest.get(start..).unwrap_or_default();
-        let (elem, next) = if let Some(end) = from.find("/>") {
-            let end = end.saturating_add(2);
-            (from.get(..end).unwrap_or_default(), from.get(end..).unwrap_or_default())
-        } else if let Some(end) = from.find("</Relationship>") {
-            let end = end.saturating_add("</Relationship>".len());
-            (from.get(..end).unwrap_or_default(), from.get(end..).unwrap_or_default())
-        } else {
-            // Malformed remainder: drop it rather than keep an external target.
-            break;
+        let (elem, next) = match split_relationship_element(from) {
+            Some(pair) => pair,
+            None => {
+                // Malformed remainder: drop it rather than keep an external target.
+                break;
+            }
         };
         if !relationship_is_external(elem) {
             out.push_str(elem);
@@ -372,8 +407,39 @@ fn scrub_rels_xml(xml: &str) -> String {
     out
 }
 
+/// Start of a `Relationship` element: `<Relationship` then whitespace, `/`, or `>`.
+fn find_relationship_element_start(rest: &str) -> Option<usize> {
+    let mut search = rest;
+    let mut base = 0usize;
+    while let Some(at) = search.find("<Relationship") {
+        let abs = base.saturating_add(at);
+        let after = rest.get(abs.saturating_add("<Relationship".len())..).unwrap_or_default();
+        if after.starts_with(|c: char| c.is_whitespace()) || after.starts_with('/') || after.starts_with('>') {
+            return Some(abs);
+        }
+        base = abs.saturating_add("<Relationship".len());
+        search = rest.get(base..).unwrap_or_default();
+    }
+    None
+}
+
+fn split_relationship_element(from: &str) -> Option<(&str, &str)> {
+    if let Some(end) = from.find("/>") {
+        let end = end.saturating_add(2);
+        return Some((from.get(..end)?, from.get(end..)?));
+    }
+    // Allow whitespace before the final `>` of a closing tag: `</Relationship >`.
+    let close = "</Relationship";
+    let at = from.find(close)?;
+    let after = from.get(at + close.len()..)?;
+    let gt = after.find('>')?;
+    let end = at.saturating_add(close.len()).saturating_add(gt).saturating_add(1);
+    Some((from.get(..end)?, from.get(end..)?))
+}
+
 fn relationship_is_external(elem: &str) -> bool {
-    if elem.contains("TargetMode=\"External\"") || elem.contains("TargetMode='External'") {
+    let lower = elem.to_ascii_lowercase();
+    if lower.contains("targetmode=\"external\"") || lower.contains("targetmode='external'") {
         return true;
     }
     let Some(target) = attr(elem, "Target") else {
@@ -398,55 +464,73 @@ fn target_is_external(target: &str) -> bool {
     {
         return true;
     }
-    // Windows drive path (C:\... or C:/...).
-    let bytes = lower.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
-        return true;
-    }
-    // Absolute POSIX path outside the package (package targets are relative).
-    if lower.starts_with('/') {
+    if path_escapes_package(&lower) {
         return true;
     }
     false
 }
 
+/// Absolute paths, drive letters, UNC, or any `..` segment (fail closed on package escapes).
+fn path_escapes_package(lower: &str) -> bool {
+    if lower.starts_with('/') || lower.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return true;
+    }
+    lower.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 fn scrub_xml_external_urls(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    // Blank attribute values that point at local/UNC filesystem targets. Leave `http(s):`
-    // alone here — OOXML `xmlns` declarations use those, and external http links are already
-    // dropped from `.rels` via `TargetMode="External"`.
-    while let Some(eq) = rest.find("=\"") {
-        let after_eq = rest.get(eq + 2..).unwrap_or_default();
-        let Some(end) = after_eq.find('"') else {
+    // Blank double- or single-quoted attribute values that escape the package. Leave bare
+    // `http(s):` xmlns values alone unless they are also path escapes (they are not).
+    while let Some((eq_at, quote)) = find_next_attr_quote(rest) {
+        let after_eq = rest.get(eq_at + 2..).unwrap_or_default();
+        let Some(end) = after_eq.find(quote) else {
             out.push_str(rest);
             return out;
         };
         let value = after_eq.get(..end).unwrap_or_default();
-        out.push_str(rest.get(..eq + 2).unwrap_or_default());
+        out.push_str(rest.get(..eq_at + 2).unwrap_or_default());
         if filesystem_url(value) {
             // Drop the value so LibreOffice cannot follow it.
         } else {
             out.push_str(value);
         }
-        out.push('"');
+        out.push(quote);
         rest = after_eq.get(end + 1..).unwrap_or_default();
     }
     out.push_str(rest);
     out
 }
 
-/// True for `file:` / `smb:` / `ftp:` / drive-letter / UNC targets (filesystem escape risk).
+fn find_next_attr_quote(rest: &str) -> Option<(usize, char)> {
+    let d = rest.find("=\"");
+    let s = rest.find("='");
+    match (d, s) {
+        (Some(a), Some(b)) if a <= b => Some((a, '"')),
+        (Some(_), Some(b)) => Some((b, '\'')),
+        (Some(a), None) => Some((a, '"')),
+        (None, Some(b)) => Some((b, '\'')),
+        (None, None) => None,
+    }
+}
+
+/// Filesystem / package-escape targets (aligned with [`target_is_external`] path rules).
+/// Does not treat plain `http(s):` as dangerous so OOXML `xmlns` survives.
 fn filesystem_url(value: &str) -> bool {
     let lower = value.trim().to_ascii_lowercase();
-    if lower.starts_with("file:") || lower.starts_with("smb:") || lower.starts_with("ftp:") || lower.starts_with("\\\\") {
+    if lower.starts_with("file:") || lower.starts_with("smb:") || lower.starts_with("ftp:") {
         return true;
     }
-    let bytes = lower.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
-        return true;
+    // http(s) with a host is not a local filesystem escape; xmlns uses these.
+    if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") {
+        return false;
     }
-    false
+    path_escapes_package(&lower) || lower.starts_with("//")
 }
 
 fn write_zip_store(entries: &[Entry]) -> Vec<u8> {
@@ -558,23 +642,34 @@ fn from_docx(name: &str, bytes: &[u8]) -> Result<Document, CreateError> {
 fn parse_rels(bytes: &[u8]) -> BTreeMap<String, String> {
     let text = String::from_utf8_lossy(bytes);
     let mut map = BTreeMap::new();
-    for chunk in text.split("<Relationship ") {
-        let id = attr(chunk, "Id").unwrap_or_default();
-        let target = attr(chunk, "Target").unwrap_or_default();
-        if !id.is_empty() && !target.is_empty() {
+    let mut rest = text.as_ref();
+    while let Some(start) = find_relationship_element_start(rest) {
+        let from = rest.get(start..).unwrap_or_default();
+        let Some((elem, next)) = split_relationship_element(from) else {
+            break;
+        };
+        let id = attr(elem, "Id").unwrap_or_default();
+        let target = attr(elem, "Target").unwrap_or_default();
+        if !id.is_empty() && !target.is_empty() && !target_is_external(&target) {
             let file = target.rsplit('/').next().unwrap_or(target.as_str()).to_string();
             map.insert(id, file);
         }
+        rest = next;
     }
     map
 }
 
 fn attr(chunk: &str, name: &str) -> Option<String> {
-    let key = format!("{name}=\"");
-    let start = chunk.find(&key)? + key.len();
-    let rest = chunk.get(start..)?;
-    let end = rest.find('"')?;
-    Some(rest.get(..end)?.to_string())
+    for quote in ['"', '\''] {
+        let key = format!("{name}={quote}");
+        if let Some(at) = chunk.find(&key) {
+            let start = at.saturating_add(key.len());
+            let rest = chunk.get(start..)?;
+            let end = rest.find(quote)?;
+            return Some(rest.get(..end)?.to_string());
+        }
+    }
+    None
 }
 
 /// Offset of the next `<w:p` or `<w:tbl` element start in `rest`, ignoring longer names such as
@@ -1070,6 +1165,65 @@ mod tests {
         assert!(!scrubbed_xml.contains("/tmp/evil"), "{scrubbed_xml}");
         assert!(!scrubbed_xml.contains("/home/me"), "{scrubbed_xml}");
         assert!(scrubbed_xml.contains("keep=\"ok.png\""), "{scrubbed_xml}");
+        assert!(!package_text_still_dangerous(&scrubbed_xml), "{scrubbed_xml}");
+    }
+
+    #[test]
+    fn scrub_catches_newline_and_single_quoted_relationship_bypasses() {
+        // Review bypass: `<Relationship` + newline instead of a space, and single-quoted Target.
+        let rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship
+ Id="rIdEvil" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target='file:///etc/passwd'/>
+<Relationship
+	Id="rIdAbs" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/etc/hosts"/>
+<Relationship Id="rIdOk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(scrubbed.contains("media/ok.png"), "{scrubbed}");
+        assert!(!scrubbed.contains("file:"), "{scrubbed}");
+        assert!(!scrubbed.contains("/etc/"), "{scrubbed}");
+        assert!(!scrubbed.contains("rIdEvil"), "{scrubbed}");
+        assert!(!scrubbed.contains("rIdAbs"), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_xml_blanks_absolute_posix_and_parent_escapes_in_either_quote_style() {
+        let xml =
+            r#"<draw xlink:href="/etc/passwd" href='../../../../etc/shadow' keep="Pictures/ok.png" xmlns:xlink="http://www.w3.org/1999/xlink"/>"#;
+        let scrubbed = scrub_xml_external_urls(xml);
+        assert!(!scrubbed.contains("/etc/passwd"), "{scrubbed}");
+        assert!(!scrubbed.contains("etc/shadow"), "{scrubbed}");
+        assert!(scrubbed.contains("keep=\"Pictures/ok.png\""), "{scrubbed}");
+        assert!(scrubbed.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_fails_closed_when_external_target_cannot_be_stripped() {
+        // A non-element `file:` residue after a malformed Relationship keeps the package unsafe.
+        let rels = r#"<?xml version="1.0"?>
+<Relationships>
+file:///etc/passwd
+<Relationship Id="rId1" Type="http://example/rel" Target="media/a.png"/>
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(package_text_still_dangerous(&scrubbed), "{scrubbed}");
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/_rels/document.xml.rels", scrubbed.as_bytes());
+        let start = out.len() as u32;
+        let size = central.len() as u32;
+        out.append(&mut central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(1u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        assert!(scrub_office_package(&out).is_none(), "must skip LibreOffice when scrub cannot guarantee safety");
     }
 
     #[test]
@@ -1122,7 +1276,13 @@ mod tests {
         assert!(target_is_external(r"C:\Windows\system32\cmd.exe"));
         assert!(target_is_external("/etc/passwd"));
         assert!(target_is_external(r"\\server\share\file"));
+        assert!(target_is_external("../embeddings/oleObject1.bin"));
+        assert!(target_is_external("foo/../../etc/passwd"));
         assert!(!target_is_external("media/image1.png"));
-        assert!(!target_is_external("../embeddings/oleObject1.bin"));
+        assert!(filesystem_url("/etc/passwd"));
+        assert!(filesystem_url("../escape.bin"));
+        assert!(filesystem_url("file:///tmp/x"));
+        assert!(!filesystem_url("http://schemas.openxmlformats.org/package/2006/relationships"));
+        assert!(!filesystem_url("Pictures/image.png"));
     }
 }
