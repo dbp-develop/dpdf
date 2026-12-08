@@ -63,21 +63,27 @@ struct Gs {
 }
 
 /// Pattern colour inherited by a nested form XObject (ISO 32000 form execution).
+///
+/// Colour names resolve against the caller's `/Pattern` map when the form already has its own
+/// `/Resources` without a `/Pattern` entry (forms do not inherit resource dictionaries).
 #[derive(Clone, Default)]
 struct InheritedPaint {
     fill_pattern: bool,
     stroke_pattern: bool,
     fill_pattern_name: Option<Vec<u8>>,
     stroke_pattern_name: Option<Vec<u8>>,
+    /// Caller's `/Pattern` dictionary for resolving inherited colour names.
+    patterns: Dict,
 }
 
 impl InheritedPaint {
-    fn from_gs(gs: &Gs) -> Self {
+    fn from_gs(gs: &Gs, patterns: &Dict) -> Self {
         Self {
             fill_pattern: gs.fill_pattern,
             stroke_pattern: gs.stroke_pattern,
             fill_pattern_name: gs.fill_pattern_name.clone(),
             stroke_pattern_name: gs.stroke_pattern_name.clone(),
+            patterns: patterns.clone(),
         }
     }
 }
@@ -898,6 +904,13 @@ fn process_with_paint(
     let fonts_res = res_dict(doc, resources, b"Font");
     let mut xobjects = res_dict(doc, resources, b"XObject");
     let mut patterns = res_dict(doc, resources, b"Pattern");
+    // A form with its own `/Resources` does not inherit the page `/Pattern` map, but inherited
+    // Pattern colour still names entries from the caller. Make those resolvable for rewrite/verify.
+    for (name, value) in inherit.patterns.iter() {
+        if !patterns.contains(name) {
+            patterns.set(name.to_vec(), value.clone());
+        }
+    }
     let color_spaces = res_dict(doc, resources, b"ColorSpace");
     let mut shadings = res_dict(doc, resources, b"Shading");
     // The current path: its operators, its bounding box in user space, and whether it clips.
@@ -1233,7 +1246,7 @@ fn process_with_paint(
                     gs.fill_pattern_name = None;
                 }
                 b"Do" => {
-                    if let Some(new) = xobject(doc, scope, &op, &gs, resources, &mut xobjects, &mut out) {
+                    if let Some(new) = xobject(doc, scope, &op, &gs, resources, &mut xobjects, &patterns, &mut out) {
                         changed = true;
                         if let Some(n) = new {
                             ops.push(n);
@@ -1385,6 +1398,9 @@ fn show(scope: &Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (Vec<O
 }
 
 /// `Do`: `None` = leave the operator alone; `Some(None)` = drop it; `Some(Some(op))` = replace it.
+/// `patterns` is the caller's working `/Pattern` map (including names inherited from outer scopes)
+/// so a nested form can resolve page-selected Pattern colour when its own Resources omit `/Pattern`.
+#[allow(clippy::too_many_arguments)]
 fn xobject(
     doc: &mut Document,
     scope: &mut Scope<'_>,
@@ -1392,6 +1408,7 @@ fn xobject(
     gs: &Gs,
     resources: &Dict,
     xobjects: &mut Dict,
+    patterns: &Dict,
     out: &mut Output,
 ) -> Option<Option<Op>> {
     let name = op.name(0)?.to_vec();
@@ -1493,7 +1510,8 @@ fn xobject(
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
             // Forms inherit the caller's Pattern colour (ISO 32000 §8.10); tiling patterns do not.
-            let inner = process_with_paint(doc, scope, std::slice::from_ref(&data), &res, fctm, InheritedPaint::from_gs(gs));
+            // Pass the caller's Pattern map too: a form with its own Resources still resolves those names.
+            let inner = process_with_paint(doc, scope, std::slice::from_ref(&data), &res, fctm, InheritedPaint::from_gs(gs, patterns));
             scope.depth -= 1;
             scope.fonts = saved_fonts;
             out.residue += inner.residue;

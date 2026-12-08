@@ -426,6 +426,30 @@ fn form_inherits_page_pattern_colour_under_a_mark() {
     assert!(res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))));
 }
 
+/// A form with its own `/Resources` (fonts, etc.) does not inherit the page `/Pattern` map, but
+/// still inherits Pattern colour. Lookup must fall back to the caller's Pattern dictionary.
+#[test]
+fn form_with_own_resources_inherits_page_pattern_colour() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETFORMRESPAT");
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >>", b"0 0 300 300 re f");
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn /Fm1 Do",
+        "/Pattern << /P1 7 0 R >> /XObject << /Fm1 8 0 R >>",
+        vec![b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 9 0 R >> >>".to_vec(), form, func],
+    );
+    assert!(
+        under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1,
+        "verify must count page Pattern colour painted inside a form that has its own Resources"
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        !bytes.windows(b"SECRETFORMRESPAT".len()).any(|w| w == b"SECRETFORMRESPAT"),
+        "page Pattern samples survived through a form with own Resources"
+    );
+}
+
 /// A cleaned tiling pattern still painted after `Q` restores Pattern colour must stay linked.
 #[test]
 fn tiling_pattern_restored_by_q_stays_linked_after_rewrite() {
