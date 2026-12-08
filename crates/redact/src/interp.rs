@@ -334,7 +334,19 @@ struct PatternScan {
     stroke_pattern: bool,
     fill_name: Option<Vec<u8>>,
     stroke_name: Option<Vec<u8>>,
+    /// Current fill pattern name resolves against the holder `/Pattern` being queried.
+    fill_holder: bool,
+    /// Current stroke pattern name resolves against the holder `/Pattern` being queried.
+    stroke_holder: bool,
     render_mode: i64,
+}
+
+/// Whether colour operators in this content stream select names from the holder resource dict
+/// (`content_uses_pattern`'s `resources`) or from a nested form's own `/Resources`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternNameScope {
+    Holder,
+    Foreign,
 }
 
 fn content_uses_pattern(
@@ -345,9 +357,10 @@ fn content_uses_pattern(
     depth: usize,
     seen: &mut HashSet<ObjRef>,
 ) -> Option<bool> {
-    content_uses_pattern_state(doc, content, resources, name, depth, seen, PatternScan::default())
+    content_uses_pattern_state(doc, content, resources, name, depth, seen, PatternScan::default(), PatternNameScope::Holder)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn content_uses_pattern_state(
     doc: &Document,
     content: &[Vec<u8>],
@@ -356,6 +369,7 @@ fn content_uses_pattern_state(
     depth: usize,
     seen: &mut HashSet<ObjRef>,
     mut gs: PatternScan,
+    name_scope: PatternNameScope,
 ) -> Option<bool> {
     let joined = Pieces::join(content);
     let ops = joined.parse().ops;
@@ -376,29 +390,36 @@ fn content_uses_pattern_state(
                     gs.stroke_pattern = pattern;
                     if !pattern {
                         gs.stroke_name = None;
+                        gs.stroke_holder = false;
                     }
                 } else {
                     gs.fill_pattern = pattern;
                     if !pattern {
                         gs.fill_name = None;
+                        gs.fill_holder = false;
                     }
                 }
             }
             b"SCN" | b"scn" => {
                 let selected = op.operands.iter().rev().find_map(Object::as_name).map(|n| n.to_vec());
+                let holder = name_scope == PatternNameScope::Holder;
                 if op.is("SCN") {
                     gs.stroke_name = selected;
+                    gs.stroke_holder = holder;
                 } else {
                     gs.fill_name = selected;
+                    gs.fill_holder = holder;
                 }
             }
             b"G" | b"RG" | b"K" => {
                 gs.stroke_pattern = false;
                 gs.stroke_name = None;
+                gs.stroke_holder = false;
             }
             b"g" | b"rg" | b"k" => {
                 gs.fill_pattern = false;
                 gs.fill_name = None;
+                gs.fill_holder = false;
             }
             b"Tr" => {
                 gs.render_mode = op.num(0).unwrap_or(0.0) as i64;
@@ -415,20 +436,21 @@ fn content_uses_pattern_state(
                     _ => op.operands.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty())),
                 };
                 if paints_text
-                    && ((fill && gs.fill_pattern && gs.fill_name.as_deref() == Some(name))
-                        || (stroke && gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)))
+                    && ((fill && gs.fill_holder && gs.fill_pattern && gs.fill_name.as_deref() == Some(name))
+                        || (stroke && gs.stroke_holder && gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)))
                 {
                     return Some(true);
                 }
             }
-            b"S" | b"s" if gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name) => {
+            b"S" | b"s" if gs.stroke_holder && gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name) => {
                 return Some(true);
             }
-            b"f" | b"F" | b"f*" if gs.fill_pattern && gs.fill_name.as_deref() == Some(name) => {
+            b"f" | b"F" | b"f*" if gs.fill_holder && gs.fill_pattern && gs.fill_name.as_deref() == Some(name) => {
                 return Some(true);
             }
             b"B" | b"B*" | b"b" | b"b*"
-                if (gs.fill_pattern && gs.fill_name.as_deref() == Some(name)) || (gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)) =>
+                if (gs.fill_holder && gs.fill_pattern && gs.fill_name.as_deref() == Some(name))
+                    || (gs.stroke_holder && gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)) =>
             {
                 return Some(true);
             }
@@ -441,13 +463,21 @@ fn content_uses_pattern_state(
                     continue;
                 }
                 if depth >= MAX_DEPTH {
+                    seen.remove(&r);
                     return None;
                 }
-                let Ok(data) = s.decoded() else { return None };
-                // Forms inherit the caller's Pattern colour (ISO 32000); resolve names against the
-                // form's own /Resources when present, else the caller's.
+                let Ok(data) = s.decoded() else {
+                    seen.remove(&r);
+                    return None;
+                };
+                // Forms inherit Pattern colour; a form with its own /Resources selects Pattern
+                // names against that dict (Foreign), while inherited colour stays holder-owned.
+                let form_has_own = s.dict.contains(b"Resources");
                 let form_res = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_else(|| resources.clone());
-                match content_uses_pattern_state(doc, std::slice::from_ref(&data), &form_res, name, depth + 1, seen, gs.clone()) {
+                let child_scope = if form_has_own { PatternNameScope::Foreign } else { PatternNameScope::Holder };
+                let used = content_uses_pattern_state(doc, std::slice::from_ref(&data), &form_res, name, depth + 1, seen, gs.clone(), child_scope);
+                seen.remove(&r);
+                match used {
                     Some(false) => {}
                     other => return other,
                 }
@@ -939,9 +969,12 @@ fn process_with_paint(
             forced_change = true;
         }
         // Ops under a hidden layer never reach the `sh` handler, so doom those shading resources
-        // here when surviving content no longer paints them.
+        // here when surviving content no longer paints them — including via resource-less forms
+        // that inherit this scope's /Shading map.
+        let kept_bytes = serialize_ops(&parsed.ops);
         for name in stripped_shadings {
-            let still_used = parsed.ops.iter().any(|op| op.is("sh") && op.name(0) == Some(name.as_slice()));
+            // Fail closed: an unreadable nested form may still paint the shading.
+            let still_used = content_uses_shading(doc, std::slice::from_ref(&kept_bytes), &xobjects, &name, 0, &mut HashSet::new()).unwrap_or(true);
             if still_used {
                 continue;
             }
@@ -1506,6 +1539,8 @@ fn xobject(
                 Err(_) => return None,
             };
             let own = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned());
+            let form_local_patterns: Option<HashSet<Vec<u8>>> =
+                own.as_ref().map(|r| res_dict(doc, r, b"Pattern").iter().map(|(n, _)| n.to_vec()).collect());
             let res = own.clone().unwrap_or_else(|| resources.clone());
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
@@ -1517,11 +1552,19 @@ fn xobject(
             out.residue += inner.residue;
             out.vertical |= inner.vertical;
             out.doomed.extend_from_slice(&inner.doomed);
-            // Pattern/shading rewrites inside the form must also update the caller's resource
-            // dict when the form inherited (or shared) those entries.
-            out.patterns.extend(inner.patterns.iter().cloned());
-            out.replaced_patterns.extend(inner.replaced_patterns.iter().cloned());
-            out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
+            // Bubble Pattern/Shading rewrites into the caller only when they refer to the caller's
+            // maps. A form with its own /Resources may reuse names like /P1 for unrelated entries.
+            match &form_local_patterns {
+                None => {
+                    out.patterns.extend(inner.patterns.iter().cloned());
+                    out.replaced_patterns.extend(inner.replaced_patterns.iter().cloned());
+                    out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
+                }
+                Some(local) => {
+                    out.patterns.extend(inner.patterns.iter().filter(|(n, _)| !local.contains(n) && patterns.contains(n)).cloned());
+                    out.replaced_patterns.extend(inner.replaced_patterns.iter().filter(|n| !local.contains(*n) && patterns.contains(n)).cloned());
+                }
+            }
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
