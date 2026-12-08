@@ -701,13 +701,26 @@ pub fn tools() -> Vec<ToolDef> {
             .ro()
             .cmd("sign.digital")
             .with(schema(json!({}), &[])),
-        t("sign_document", "Sign a document", "Sign with a digital ID (a .p12/.pfx path, or on macOS a Keychain identity: \"keychain:<common name or fingerprint>\" from sign_keychain_ids, or on Windows a store identity: \"windows:<common name or fingerprint>\" from sign_windows_ids) and save the signed file to `out` (signing always saves, as in Acrobat; the document then shows the signed file). Sign an existing empty signature field (`field`), or a new one on `page` at `rect` (omit rect for an invisible signature). certify: no_changes, form_fill or comments makes a certification signature. graphic shows a picture where the signer's name would be large (Acrobat: Configure Signature Appearance): {\"image\": path} (PNG or JPEG), {\"text\": name} (typed in the Fill & Sign script font) or {\"strokes\": [[[x, y], …], …]} (y up, the drawing pad 1 wide); it needs a visible signature. appearance chooses what a visible signature shows (default: name, date and labels; reason, location and distinguished_name are off unless turned on). labels gives the words of its labels, e.g. in another language (default English: \"Digitally signed by\", \"DN: \", \"Reason: \", \"Location: \", \"Date: \"; include the separator); each must be in Western European characters (Windows-1252), the only ones the signature's font draws, or the call is refused naming the label and character. PAdES B-B, SHA-256 (SHA-384 for P-384 keys).")
+        t("sign_pkcs11_ids", "List PKCS #11 digital IDs", "Native only: signing identities on a Cryptoki module (smart card / USB token). Pass `module` (a .so/.dylib/.dll path) or set PDFCRAFT_PKCS11_MODULE. Optional `pin` logs into the token. Returns pkcs11:<fingerprint> references for sign_document. Missing modules or empty slots return a clear error — nothing is invented when hardware is absent.")
+            .ro()
+            .cmd("sign.digital")
+            .with(schema(
+                json!({
+                    "module": { "type": "string", "description": "Path to the PKCS #11 module; defaults to PDFCRAFT_PKCS11_MODULE." },
+                    "pin": { "type": "string", "description": "Token PIN when login is required to list private keys." },
+                }),
+                &[],
+            )),
+        t("sign_document", "Sign a document", "Sign with a digital ID (a .p12/.pfx path, or on macOS a Keychain identity: \"keychain:<common name or fingerprint>\" from sign_keychain_ids, or on Windows a store identity: \"windows:<common name or fingerprint>\" from sign_windows_ids, or a PKCS #11 identity: \"pkcs11:<fingerprint>\" from sign_pkcs11_ids with optional module/pin) and save the signed file to `out` (signing always saves, as in Acrobat; the document then shows the signed file). Sign an existing empty signature field (`field`), or a new one on `page` at `rect` (omit rect for an invisible signature). certify: no_changes, form_fill or comments makes a certification signature. graphic shows a picture where the signer's name would be large (Acrobat: Configure Signature Appearance): {\"image\": path} (PNG or JPEG), {\"text\": name} (typed in the Fill & Sign script font) or {\"strokes\": [[[x, y], …], …]} (y up, the drawing pad 1 wide); it needs a visible signature. appearance chooses what a visible signature shows (default: name, date and labels; reason, location and distinguished_name are off unless turned on). labels gives the words of its labels, e.g. in another language (default English: \"Digitally signed by\", \"DN: \", \"Reason: \", \"Location: \", \"Date: \"; include the separator); each must be in Western European characters (Windows-1252), the only ones the signature's font draws, or the call is refused naming the label and character. Optional timestamp_url (http/https RFC 3161) embeds a signature timestamp (PAdES B-T); the tool opens a network connection only when that URL is given. PAdES B-B, SHA-256 (SHA-384 for P-384 keys).")
             .cmd("sign.digital")
             .with(schema(
                 json!({
                     "doc": doc(),
-                    "id": { "type": "string", "description": "Digital ID file (.p12 / .pfx), keychain: reference on macOS, or windows: reference on Windows." },
+                    "id": { "type": "string", "description": "Digital ID file (.p12 / .pfx), keychain: reference on macOS, windows: reference on Windows, or pkcs11: reference." },
                     "password": { "type": "string" },
+                    "module": { "type": "string", "description": "PKCS #11 module path when id is pkcs11:…" },
+                    "pin": { "type": "string", "description": "PKCS #11 token PIN when id is pkcs11:…" },
+                    "timestamp_url": { "type": "string", "description": "Optional RFC 3161 timestamp server URL (http/https). Opt-in network." },
                     "field": { "type": "string" },
                     "page": { "type": "integer", "minimum": 1 },
                     "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
@@ -759,6 +772,30 @@ pub fn tools() -> Vec<ToolDef> {
             json!({ "paths": { "type": "array", "items": { "type": "string" } }, "password": { "type": "string" }, "clear": { "type": "boolean" } }),
             &[],
         )),
+        t("sign_timestamp_document", "Add a document timestamp", "Append a standalone RFC 3161 document timestamp (/ETSI.RFC3161) covering the whole file. Requires timestamp_url (http/https); opens a network connection only for that URL. Saves to out and reloads the document.")
+            .cmd("sign.digital")
+            .with(schema(
+                json!({
+                    "doc": doc(),
+                    "timestamp_url": { "type": "string", "description": "RFC 3161 timestamp server URL (http/https)." },
+                    "date": { "type": "string", "description": "Optional PDF date string; defaults to the session clock." },
+                    "out": { "type": "string" },
+                }),
+                &["doc", "timestamp_url", "out"],
+            )),
+        t("sign_embed_ltv", "Embed LTV evidence (DSS/VRI)", "Merge certificates and revocation evidence into the catalog /DSS with /VRI entries (PAdES B-LT). Pass DER blobs as path arrays (certs, ocsps, crls), and/or fetch: true to pull OCSP/CRL online from the newest signature's certificate URLs (opt-in network). Saves to out.")
+            .cmd("sign.digital")
+            .with(schema(
+                json!({
+                    "doc": doc(),
+                    "certs": { "type": "array", "items": { "type": "string" }, "description": "Certificate DER/PEM file paths." },
+                    "ocsps": { "type": "array", "items": { "type": "string" }, "description": "OCSP response DER file paths." },
+                    "crls": { "type": "array", "items": { "type": "string" }, "description": "CRL DER file paths." },
+                    "fetch": { "type": "boolean", "description": "When true, fetch OCSP/CRL from the signer's certificate AIA/CRLDP URLs." },
+                    "out": { "type": "string" },
+                }),
+                &["doc", "out"],
+            )),
         t("comment_mark", "Mark a comment with a checkmark", "Mark or unmark a comment with a checkmark (Acrobat: Mark with checkmark), recorded as a private reply. Undoable.").with(schema(
             comment_ref(json!({ "marked": { "type": "boolean", "description": "Default true." }, "author": { "type": "string" } })),
             &["doc"],

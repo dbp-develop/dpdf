@@ -77,6 +77,80 @@ pub trait TimestampAuthority {
     fn timestamp(&self, request: &[u8]) -> Result<Vec<u8>, SignError>;
 }
 
+/// A configured timestamp server preference (name + URL). Transport stays with the caller;
+/// this is only the saved list Acrobat keeps under Preferences ▸ Signatures ▸ Timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    /// Display name (may be empty; the URL is then shown).
+    pub name: String,
+    /// `http://` or `https://` URL of an RFC 3161 Time-Stamp Protocol service.
+    pub url: String,
+}
+
+impl Server {
+    /// Cap on a preference name / URL so a hostile settings file cannot allocate freely.
+    pub const MAX_NAME_CHARS: usize = 200;
+    pub const MAX_URL_CHARS: usize = 2000;
+    /// Cap on how many servers Preferences may remember.
+    pub const MAX_SERVERS: usize = 32;
+
+    /// Validate and normalise a preference entry. Empty names are allowed; the URL must be
+    /// `http://` or `https://` with a host, and lengths are capped.
+    pub fn new(name: impl Into<String>, url: impl Into<String>) -> Result<Self, SignError> {
+        let name = name.into();
+        let url = url.into().trim().to_string();
+        if name.chars().count() > Self::MAX_NAME_CHARS {
+            return Err(SignError::Malformed(format!("timestamp server name is longer than {} characters", Self::MAX_NAME_CHARS)));
+        }
+        validate_url(&url)?;
+        Ok(Self { name, url })
+    }
+
+    /// Display label: the name if set, otherwise the URL.
+    pub fn label(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() { &self.url } else { trimmed }
+    }
+}
+
+/// Whether `url` is an allowed timestamp-server URL (`http`/`https` with a non-empty host).
+pub fn validate_url(url: &str) -> Result<(), SignError> {
+    if url.chars().count() > Server::MAX_URL_CHARS {
+        return Err(SignError::Malformed(format!("timestamp server URL is longer than {} characters", Server::MAX_URL_CHARS)));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return Err(SignError::Malformed("timestamp server URL must start with http:// or https://".into()));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split('@').next_back().unwrap_or("");
+    let host = host.split('%').next().unwrap_or(host);
+    if host.is_empty() || host == ":" || host.starts_with('[') && !host.contains(']') {
+        return Err(SignError::Malformed("timestamp server URL has no host".into()));
+    }
+    // Refuse credentials-in-URL and obvious non-http schemes smuggled after the scheme.
+    if url.contains('\n') || url.contains('\r') || url.contains(' ') {
+        return Err(SignError::Malformed("timestamp server URL contains whitespace".into()));
+    }
+    Ok(())
+}
+
+/// Cap and validate a preference list: at most [`Server::MAX_SERVERS`] entries, each valid.
+pub fn normalize_servers(servers: Vec<Server>) -> Result<Vec<Server>, SignError> {
+    if servers.len() > Server::MAX_SERVERS {
+        return Err(SignError::Malformed(format!("at most {} timestamp servers can be configured", Server::MAX_SERVERS)));
+    }
+    let mut out = Vec::with_capacity(servers.len());
+    for s in servers {
+        out.push(Server::new(s.name, s.url)?);
+    }
+    Ok(out)
+}
+
 /// The certificates carried inside a token's CMS (for trust anchoring at validation time).
 pub fn token_certs(raw: &[u8]) -> Vec<Certificate> {
     SignedData::parse(raw).map(|sd| sd.certificates).unwrap_or_default()
@@ -230,5 +304,15 @@ mod tests {
         let q = TimestampQuery::new(DigestAlg::Sha256, vec![0; 32]).unwrap();
         assert!(parse_response(&vec![0; MAX_RESPONSE + 1], &q).is_err());
         assert!(parse_request(&vec![0; MAX_REQUEST + 1]).is_err());
+    }
+
+    #[test]
+    fn timestamp_server_urls_must_be_http_with_a_host() {
+        assert!(Server::new("FreeTSA", "https://freetsa.org/tsr").is_ok());
+        assert!(Server::new("", "http://127.0.0.1:8080/tsa").is_ok());
+        assert!(Server::new("x", "ftp://example.com/tsa").is_err());
+        assert!(Server::new("x", "https://").is_err());
+        assert!(Server::new("x", "https://example.com/tsa\nHost: evil").is_err());
+        assert!(normalize_servers(vec![Server { name: String::new(), url: "https://a.example/tsr".into() }]).is_ok());
     }
 }

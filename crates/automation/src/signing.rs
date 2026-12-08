@@ -188,6 +188,17 @@ impl Automation {
             #[cfg(not(target_os = "windows"))]
             return Err(failed(format!("windows:{r}: Windows certificate store identities are only available on Windows")));
         }
+        if let Some(r) = a.str("id")?.strip_prefix("pkcs11:") {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let module = sign::pkcs11::module_path(a.opt_str("module")?).map_err(failed)?;
+                // Module paths are Cryptoki libraries on the machine, not document files under
+                // --root; only the document and output paths stay confined.
+                return sign::pkcs11::find(&module, &format!("pkcs11:{r}"), a.opt_str("pin")?).map_err(failed);
+            }
+            #[cfg(target_arch = "wasm32")]
+            return Err(failed(format!("pkcs11:{r}: PKCS #11 tokens are not available in the browser")));
+        }
         let path = self.resolve(a.str("id")?, false)?;
         let bytes = std::fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
         sign::pkcs12::open(&bytes, a.opt_str("password")?.unwrap_or("")).map_err(|e| match e {
@@ -258,17 +269,151 @@ impl Automation {
             graphic,
             ..SignOptions::default()
         };
-        let signed = self.session.sign(doc_id, &id, opts).map_err(|e| match e {
-            // A graphic the signer refuses is the caller's to fix.
-            pdfcraft_engine::EditError::Sign(m) if m.starts_with("the signature graphic") => bad(m),
-            e => failed(e),
-        })?;
+        let signed = match a.opt_str("timestamp_url")? {
+            Some(url) => {
+                let tsa = crate::http_sign::HttpTimestampAuthority::new(url).map_err(failed)?;
+                self.session.sign_with_timestamp(doc_id, &id, opts, &tsa).map_err(|e| match e {
+                    pdfcraft_engine::EditError::Sign(m) if m.starts_with("the signature graphic") => bad(m),
+                    e => failed(e),
+                })?
+            }
+            None => self.session.sign(doc_id, &id, opts).map_err(|e| match e {
+                // A graphic the signer refuses is the caller's to fix.
+                pdfcraft_engine::EditError::Sign(m) if m.starts_with("the signature graphic") => bad(m),
+                e => failed(e),
+            })?,
+        };
         write_atomic(&out, &signed)?;
         let path = out.to_string_lossy().into_owned();
         self.session.mark_signed(doc_id, signed.clone(), Some(path.clone())).map_err(failed)?;
         let doc = self.doc(a)?;
         let newest = doc.signatures.iter().filter(|s| s.signed).max_by_key(|s| s.revision).cloned();
         Ok(json!({ "path": path, "bytes": signed.len(), "signature": newest.map(|s| self.sig_json(a, &s)).transpose()? }))
+    }
+
+    /// Append a document timestamp (`/ETSI.RFC3161`) via an explicit RFC 3161 URL.
+    pub(crate) fn sign_timestamp_document(&mut self, a: &Args) -> Result<Value> {
+        let doc = self.doc(a)?;
+        let doc_id = doc.id;
+        let url = a.str("timestamp_url")?;
+        let tsa = crate::http_sign::HttpTimestampAuthority::new(url).map_err(failed)?;
+        let date = a.opt_str("date")?.map(str::to_string).unwrap_or_else(|| {
+            let secs = self.session.now_secs();
+            // PDF date string in UTC; the TSA's genTime is authoritative for validation.
+            let t = sign::Time::from_unix(secs);
+            format!("D:{:04}{:02}{:02}{:02}{:02}{:02}Z", t.year, t.month, t.day, t.hour, t.minute, t.second)
+        });
+        let out = self.resolve(a.str("out")?, true)?;
+        let stamped = self.session.timestamp_document(doc_id, &tsa, date).map_err(failed)?;
+        write_atomic(&out, &stamped)?;
+        let path = out.to_string_lossy().into_owned();
+        self.session.mark_signed(doc_id, stamped.clone(), Some(path.clone())).map_err(failed)?;
+        Ok(json!({ "path": path, "bytes": stamped.len() }))
+    }
+
+    /// Embed DSS/VRI LTV evidence: caller-supplied DER paths and/or online OCSP/CRL fetch.
+    pub(crate) fn sign_embed_ltv(&mut self, a: &Args) -> Result<Value> {
+        let doc = self.doc(a)?;
+        let doc_id = doc.id;
+        let mut evidence = sign::dss::Evidence::default();
+        let load_blobs = |paths: Option<&Value>, label: &str| -> Result<Vec<Vec<u8>>> {
+            let Some(v) = paths.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+            let arr = v.as_array().ok_or_else(|| bad(format!("{label} must be an array of paths")))?;
+            let mut out = Vec::new();
+            for p in arr {
+                let path = self.resolve(p.as_str().ok_or_else(|| bad(format!("{label} entries must be paths")))?, false)?;
+                let bytes = std::fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
+                if bytes.len() > 2 * 1024 * 1024 {
+                    return Err(bad(format!("{}: {} exceeds the 2 MiB evidence limit", path.display(), label)));
+                }
+                out.push(bytes);
+            }
+            Ok(out)
+        };
+        evidence.certs = load_blobs(a.get("certs"), "certs")?;
+        evidence.ocsps = load_blobs(a.get("ocsps"), "ocsps")?;
+        evidence.crls = load_blobs(a.get("crls"), "crls")?;
+        if a.opt_bool("fetch")?.unwrap_or(false) {
+            // Online fetch is opt-in. Build a chain from the newest signed signature when present.
+            let chain = doc
+                .signatures
+                .iter()
+                .filter(|s| s.signed)
+                .max_by_key(|s| s.revision)
+                .map(|s| {
+                    // `chain` is signer-first when validation built it; otherwise start from the
+                    // leaf certificate and append whatever issuers are present.
+                    if s.chain.len() >= 2 {
+                        s.chain.clone()
+                    } else {
+                        let mut c = Vec::new();
+                        if let Some(cert) = &s.certificate {
+                            c.push(cert.clone());
+                        }
+                        for issuer in &s.chain {
+                            if c.last().is_none_or(|leaf| leaf.raw != issuer.raw) {
+                                c.push(issuer.clone());
+                            }
+                        }
+                        c
+                    }
+                })
+                .filter(|c| c.len() >= 2)
+                .ok_or_else(|| {
+                    bad("fetch: true needs a signed signature whose certificate chain includes an issuer (sign with a .p12 that embeds issuers, or pass certs)")
+                })?;
+            let client = crate::http_sign::HttpClient::new();
+            let fetched = sign::revocation::fetch_evidence(&chain, &client).map_err(failed)?;
+            for c in fetched.certs {
+                if !evidence.certs.iter().any(|b| b == &c) {
+                    evidence.certs.push(c);
+                }
+            }
+            for o in fetched.ocsps {
+                if !evidence.ocsps.iter().any(|b| b == &o) {
+                    evidence.ocsps.push(o);
+                }
+            }
+            for c in fetched.crls {
+                if !evidence.crls.iter().any(|b| b == &c) {
+                    evidence.crls.push(c);
+                }
+            }
+        }
+        if evidence.certs.is_empty() && evidence.ocsps.is_empty() && evidence.crls.is_empty() {
+            return Err(bad("pass certs, ocsps, and/or crls paths, or fetch: true for online OCSP/CRL"));
+        }
+        let out = self.resolve(a.str("out")?, true)?;
+        let embedded = self.session.embed_ltv(doc_id, &evidence).map_err(failed)?;
+        write_atomic(&out, &embedded)?;
+        let path = out.to_string_lossy().into_owned();
+        self.session.mark_signed(doc_id, embedded.clone(), Some(path.clone())).map_err(failed)?;
+        Ok(json!({
+            "path": path,
+            "bytes": embedded.len(),
+            "certs": evidence.certs.len(),
+            "ocsps": evidence.ocsps.len(),
+            "crls": evidence.crls.len(),
+        }))
+    }
+
+    /// List PKCS #11 identities on a Cryptoki module (opt-in path / PDFCRAFT_PKCS11_MODULE).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sign_pkcs11_ids(&self, a: &Args) -> Result<Value> {
+        let module = sign::pkcs11::module_path(a.opt_str("module")?).map_err(failed)?;
+        let ids = sign::pkcs11::list(&module, a.opt_str("pin")?).map_err(failed)?;
+        let list: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": sign::pkcs11::reference(&id.certificate),
+                    "label": id.friendly_name,
+                    "certificate": cert_json(&id.certificate),
+                    "module": module.to_string_lossy(),
+                })
+            })
+            .collect();
+        Ok(json!({ "count": list.len(), "module": module.to_string_lossy(), "ids": list }))
     }
 
     /// `{"image": path}` (PNG or JPEG), `{"text": name}` (typed in the script font) or

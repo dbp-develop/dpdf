@@ -16,6 +16,8 @@ pub mod graphic;
 pub mod keychain;
 pub mod keys;
 pub mod pdf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pkcs11;
 pub mod pkcs12;
 pub mod revocation;
 mod rsa_pad;
@@ -32,7 +34,7 @@ pub use pdf::{
     in_english, kind, list as signatures, sign, sign_with_timestamp, timestamp_document, validate,
 };
 pub use pkcs12::DigitalId;
-pub use timestamp::{TimestampAuthority, TimestampQuery, TimestampToken};
+pub use timestamp::{Server as TimestampServer, TimestampAuthority, TimestampQuery, TimestampToken};
 pub use x509::{Certificate, Name};
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +49,9 @@ pub enum SignError {
     Crypto(String),
     #[error("{0}")]
     Pdf(String),
+    /// An opt-in network fetch (timestamp server or OCSP/CRL) failed.
+    #[error("{0}")]
+    Network(String),
     #[error(transparent)]
     Cos(#[from] pdfcraft_cos::CosError),
 }

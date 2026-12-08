@@ -4787,10 +4787,10 @@ fn quick_bar(app: &mut PdfCraftApp, area: Rect, ui: &mut egui::Ui) {
                     }
                     if let Some(i) = app.active {
                         let is_org = app.views.get(i).is_some_and(|v| v.organize);
-                        if icons::button(ui, "layout-grid", 32.0, is_org, tl!("Organize pages")).clicked() {
-                            if let Some(v) = app.views.get_mut(i) {
-                                v.organize = !v.organize;
-                            }
+                        if icons::button(ui, "layout-grid", 32.0, is_org, tl!("Organize pages")).clicked()
+                            && let Some(v) = app.views.get_mut(i)
+                        {
+                            v.organize = !v.organize;
                         }
                     }
                     // Comment ▸, Highlight ▸, Draw ▸ (Acrobat's comment toolbar groups). Clicking a

@@ -1,5 +1,6 @@
 # Where PdfCraft falls short of Acrobat Pro
 
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 10: PKCS #11 module path, timestamp-server preferences, opt-in online OCSP/CRL and automation tools; FieldMDP / OS trust / Sign-dialog wiring remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 7: accented Latin OCR via PP-OCRv5 Latin; CJK/scripts and Unicode layer remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 3: keep MCID tags on paragraph rewrite; sibling subset font reuse; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -41,7 +42,7 @@ update the numbers.
 | 7 | OCR past English still missing scripts and a Unicode layer | feature | 25–50 | [file-format-parity.md](file-format-parity.md) |
 | 8 | Office export weak, Office import partial | file format | 35–70 | [file-format-parity.md](file-format-parity.md) |
 | 9 | No Preflight; PDF/A partial; PDF/X and PDF/UA absent | standards | 65–115 | [pdf-spec-parity.md](pdf-spec-parity.md) |
-| 10 | Signatures: no PKCS #11, timestamp servers or online revocation | feature, hardware | 40–70 | [pdf-spec-parity.md](pdf-spec-parity.md) |
+| 10 | Signatures: PKCS #11 / timestamp / online LTV still incomplete | feature, hardware | 25–45 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 11 | Accessibility: checker only, no tagging tools | feature | 40–70 | [target-app-parity.md](target-app-parity.md) |
 | 12 | No measured fidelity harness against Acrobat | quality | (in 2) | [target-app-parity.md](target-app-parity.md) |
 | 13 | Performance budgets and lazy loading of very large files | performance | 25–45 | this file |
@@ -200,20 +201,23 @@ update the numbers.
 - **Impact:** blocks print shops, archives and accessibility compliance work.
 - **Estimate:** 65–115 h. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
 
-### 10. Signatures: no PKCS #11, timestamp servers or online revocation
+### 10. Signatures: PKCS #11 / timestamp / online LTV still incomplete
 
-- **Missing:** PKCS #11 tokens and smart cards on macOS and Linux; timestamp-server preferences;
-  fetching OCSP/CRL online for LTV; FieldMDP and locking fields on signing; the OS trust store; EU
-  Trusted Lists; signature graphics and saved appearances; compare signed version; signing in the
-  browser.
-- **Evidence:** `sign.pkcs11`, `sign.timestamp-servers`, `sign.field-mdp`, `sign.os-trust`,
-  `sign.eutl` planned; `sign.pades-bt`, `sign.ltv`, `sign.ocsp-crl` partial (caller-supplied
-  evidence). Users ask for Acrobat-like validation
+- **Missing:** Sign-dialog wiring for preference TSA servers and PKCS #11 picker; FieldMDP and
+  locking fields on signing; the OS trust store; EU Trusted Lists; named saved appearances;
+  compare signed version; signing in the browser. PKCS #11 needs real hardware beyond the
+  missing-module path covered in CI.
+- **Shipped in part:** Cryptoki module path (`sign.pkcs11` partial); timestamp-server preferences
+  and opt-in HTTP TSA (`sign.timestamp-servers`, `sign.pades-bt`, `sign.document-timestamp`
+  partial); online OCSP/CRL fetch via `sign_embed_ltv fetch:true` (`sign.ltv`, `sign.ocsp-crl`
+  partial).
+- **Evidence:** `sign.field-mdp`, `sign.os-trust`, `sign.eutl` planned; the timestamp / LTV /
+  PKCS #11 rows above are partial. Users ask for Acrobat-like validation
   ([#824](https://github.com/storytold/pdfcraft/issues/824),
   [#775](https://github.com/storytold/pdfcraft/issues/775),
   [#718](https://github.com/storytold/pdfcraft/issues/718)).
 - **Impact:** government and legal users sign with tokens and need B-LT/B-LTA.
-- **Estimate:** 40–70 h; tokens need hardware to test. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
+- **Estimate:** 25–45 h remaining; tokens need hardware to test. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
 
 ### 11. Accessibility: only text-only automatic structure creation
 

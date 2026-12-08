@@ -19,6 +19,8 @@ sha2 = "0.11"
 tempfile = "3.27"
 png = "0.18"
 base64 = { version = "0.22", optional = true }
+# Opt-in HTTPS for timestamp servers and online OCSP/CRL (same stack as Help ▸ Check for updates).
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "_ring"] }
 
 
 [features]
