@@ -380,7 +380,10 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let text = String::from_utf8_lossy(&entry.data);
-        if name_lower.ends_with(".xml") && xml_has_external_formula(&text) {
+        if name_lower.ends_with(".rels") && rels_has_unsafe_ole_or_control_type(&text) {
+            return None;
+        }
+        if (name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml")) && xml_has_unsafe_external_content(&text) {
             return None;
         }
         let data = if name_lower.ends_with(".rels") {
@@ -401,20 +404,142 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(write_zip_store(&cleaned))
 }
 
-fn part_is_unsafe_for_sidecar(name_lower: &str) -> bool {
-    name_lower.contains("/embeddings/")
-        || name_lower.contains("/activex/")
-        || name_lower.ends_with("vbaproject.bin")
-        || name_lower.ends_with(".html")
+/// OLE/ActiveX/VBA/HTML/MHT/SVG anywhere in the package — not only under `/embeddings/`.
+fn part_is_unsafe_for_sidecar(name: &str) -> bool {
+    let name_lower = name.to_ascii_lowercase();
+    let name = name_lower.trim_start_matches('/');
+    if name.split('/').any(|seg| seg == "embeddings" || seg == "activex") {
+        return true;
+    }
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.contains("oleobject") || base.contains("vbaproject") || base.contains("activex") {
+        return true;
+    }
+    name_lower.ends_with(".html")
         || name_lower.ends_with(".htm")
         || name_lower.ends_with(".mht")
         || name_lower.ends_with(".mhtml")
         || name_lower.ends_with(".svg")
 }
 
-fn xml_has_external_formula(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    upper.contains("WEBSERVICE") || upper.contains("DDE(") || upper.contains("|DDE") || upper.contains("DDEAUTO")
+/// Relationship Type URIs that mean nested OLE / ActiveX / VBA / embedded package.
+fn rels_has_unsafe_ole_or_control_type(text: &str) -> bool {
+    for_each_start_tag(text, |tag| {
+        let lower = tag.to_ascii_lowercase();
+        if !(lower.contains("<relationship") || lower.contains(":relationship")) {
+            return false;
+        }
+        let Some(ty) = attr(tag, "Type") else {
+            return false;
+        };
+        let ty = decode_xml_char_refs(&ty).to_ascii_lowercase();
+        relationship_type_is_unsafe_ole_or_control(&ty)
+    })
+}
+
+fn relationship_type_is_unsafe_ole_or_control(ty_lower: &str) -> bool {
+    // Match the OPC leaf name so Relationship xmlns URIs are irrelevant.
+    let leaf = ty_lower.rsplit('/').next().unwrap_or(ty_lower);
+    matches!(leaf, "oleobject" | "oleobjectlink" | "package" | "control" | "vbaproject" | "vbadata" | "activexcontrol")
+        || ty_lower.contains("activex")
+}
+
+/// Field/DDE/WEBSERVICE content in element text / CDATA (not tag names or attributes).
+fn xml_has_unsafe_external_content(text: &str) -> bool {
+    let upper = xml_character_data(text).to_ascii_uppercase();
+    if upper.contains("WEBSERVICE")
+        || upper.contains("INCLUDETEXT")
+        || upper.contains("INCLUDEPICTURE")
+        || upper.contains("DDEAUTO")
+        || upper.contains("DDE(")
+        || upper.contains("|DDE")
+    {
+        return true;
+    }
+    if field_name_token(&upper, "DDE")
+        || field_name_token(&upper, "LINK")
+        || field_name_token(&upper, "IMPORT")
+        || field_name_token(&upper, "HYPERLINK")
+    {
+        return true;
+    }
+    classic_excel_dde_formula(&upper)
+}
+
+/// Concatenate character data and CDATA so tag names like `w:hyperlink` are not scanned.
+fn xml_character_data(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(rest.get(..lt).unwrap_or_default());
+        let after = rest.get(lt..).unwrap_or_default();
+        if after.starts_with("<!--") {
+            let end = after.find("-->").map(|i| i.saturating_add(3)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<?") {
+            let end = after.find("?>").map(|i| i.saturating_add(2)).unwrap_or(after.len());
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            let start = "<![CDATA[".len();
+            let body = after.get(start..).unwrap_or_default();
+            if let Some(end) = body.find("]]>") {
+                out.push_str(body.get(..end).unwrap_or_default());
+                rest = body.get(end.saturating_add(3)..).unwrap_or_default();
+            } else {
+                out.push_str(body);
+                return out;
+            }
+            continue;
+        }
+        let end = after.find('>').map(|i| i.saturating_add(1)).unwrap_or(after.len());
+        rest = after.get(end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Word field instruction token (` DDE `, start-of-string `LINK `, etc.).
+fn field_name_token(upper: &str, name: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let needle = name.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(rest) = bytes.get(i..) {
+        let Some(rel) = rest.windows(needle.len()).position(|w| w == needle) else {
+            return false;
+        };
+        let at = i.saturating_add(rel);
+        let before_ok = at == 0 || bytes.get(at.saturating_sub(1)).is_some_and(|b| !b.is_ascii_alphanumeric());
+        let after = at.saturating_add(needle.len());
+        let after_ok = bytes.get(after).is_none_or(|b| !b.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        i = at.saturating_add(1);
+    }
+    false
+}
+
+/// Classic Excel DDE: `CMD|'/C …'!A0` / `APP|topic!item`.
+fn classic_excel_dde_formula(upper: &str) -> bool {
+    let Some(pipe) = upper.find('|') else {
+        return false;
+    };
+    let before = upper.get(..pipe).unwrap_or_default();
+    let after = upper.get(pipe.saturating_add(1)..).unwrap_or_default();
+    if !after.contains('!') {
+        return false;
+    }
+    let app = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+    !app.is_empty()
+        && app.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && (after.starts_with('\'') || after.starts_with('"') || after.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
 /// True when scrubbed XML still has external link attributes inside tags.
@@ -1730,38 +1855,98 @@ mod tests {
         assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
     }
 
+    fn finish_zip(out: &mut Vec<u8>, central: &mut Vec<u8>, count: u16) -> Vec<u8> {
+        let start = out.len() as u32;
+        let size = central.len() as u32;
+        out.append(central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(count.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.clone()
+    }
+
     #[test]
     fn package_with_embeddings_or_webservice_is_refused() {
         let mut out = Vec::new();
         let mut central = Vec::new();
         store_entry(&mut out, &mut central, "word/document.xml", b"<w:document/>");
         store_entry(&mut out, &mut central, "word/embeddings/oleObject1.bin", b"OLE");
-        let start = out.len() as u32;
-        let size = central.len() as u32;
-        out.append(&mut central);
-        out.extend(0x0605_4b50u32.to_le_bytes());
-        out.extend([0u8; 4]);
-        out.extend(2u16.to_le_bytes());
-        out.extend(2u16.to_le_bytes());
-        out.extend(size.to_le_bytes());
-        out.extend(start.to_le_bytes());
-        out.extend(0u16.to_le_bytes());
-        assert!(scrub_office_package(&out).is_none());
+        let zip = finish_zip(&mut out, &mut central, 2);
+        assert!(scrub_office_package(&zip).is_none());
 
         let mut out2 = Vec::new();
         let mut central2 = Vec::new();
         store_entry(&mut out2, &mut central2, "xl/worksheets/sheet1.xml", b"<c><f>WEBSERVICE(\"http://evil\")</f></c>");
-        let start2 = out2.len() as u32;
-        let size2 = central2.len() as u32;
-        out2.append(&mut central2);
-        out2.extend(0x0605_4b50u32.to_le_bytes());
-        out2.extend([0u8; 4]);
-        out2.extend(1u16.to_le_bytes());
-        out2.extend(1u16.to_le_bytes());
-        out2.extend(size2.to_le_bytes());
-        out2.extend(start2.to_le_bytes());
-        out2.extend(0u16.to_le_bytes());
-        assert!(scrub_office_package(&out2).is_none());
+        let zip2 = finish_zip(&mut out2, &mut central2, 1);
+        assert!(scrub_office_package(&zip2).is_none());
+    }
+
+    #[test]
+    fn ole_object_outside_embeddings_path_is_refused() {
+        // OPC can place OLE beside media or at package root without `/embeddings/`.
+        assert!(part_is_unsafe_for_sidecar("word/oleobject1.bin"));
+        assert!(part_is_unsafe_for_sidecar("word/media/oleObject1.bin"));
+        assert!(part_is_unsafe_for_sidecar("embeddings/oleObject1.bin"));
+        assert!(!part_is_unsafe_for_sidecar("word/media/image1.png"));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", b"<w:document/>");
+        store_entry(&mut out, &mut central, "word/media/oleObject1.bin", b"OLE");
+        let zip = finish_zip(&mut out, &mut central, 2);
+        assert!(scrub_office_package(&zip).is_none());
+
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "word/document.xml", b"<w:document/>");
+        store_entry(
+            &mut out2,
+            &mut central2,
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="media/payload.bin"/>
+</Relationships>"#,
+        );
+        store_entry(&mut out2, &mut central2, "word/media/payload.bin", b"OLE");
+        let zip2 = finish_zip(&mut out2, &mut central2, 3);
+        assert!(scrub_office_package(&zip2).is_none());
+
+        // Ordinary images still scrub cleanly.
+        let mut out3 = Vec::new();
+        let mut central3 = Vec::new();
+        store_entry(&mut out3, &mut central3, "word/document.xml", b"<w:document/>");
+        store_entry(&mut out3, &mut central3, "word/media/image1.png", &[0x89, b'P', b'N', b'G']);
+        let zip3 = finish_zip(&mut out3, &mut central3, 2);
+        assert!(scrub_office_package(&zip3).is_some());
+    }
+
+    #[test]
+    fn instr_text_includetext_and_excel_dde_body_are_refused() {
+        assert!(xml_has_unsafe_external_content(r#"<w:instrText xml:space="preserve"> INCLUDETEXT "C:\\secret.txt" </w:instrText>"#));
+        assert!(xml_has_unsafe_external_content(r#"<w:instrText> INCLUDEPICTURE "\\\\server\\share\\x.png" </w:instrText>"#));
+        assert!(xml_has_unsafe_external_content(r#"<f>CMD|'/C calc.exe'!A0</f>"#));
+        assert!(!xml_has_unsafe_external_content(r#"<w:t>Please open the profile: settings and the file: notes.docx</w:t>"#));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(
+            &mut out,
+            &mut central,
+            "word/document.xml",
+            br#"<?xml version="1.0"?><w:document><w:instrText> INCLUDETEXT "C:\secret.txt" </w:instrText></w:document>"#,
+        );
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "xl/worksheets/sheet1.xml", b"<c><f>CMD|'/C calc.exe'!A0</f></c>");
+        let zip2 = finish_zip(&mut out2, &mut central2, 1);
+        assert!(scrub_office_package(&zip2).is_none());
     }
 
     #[test]
