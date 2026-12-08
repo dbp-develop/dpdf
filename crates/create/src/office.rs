@@ -575,11 +575,11 @@ fn part_is_markup(name_lower: &str, data: &[u8], markup_targets: &BTreeSet<Strin
         return markup_bytes_sniff(data);
     }
     let base = path.rsplit('/').next().unwrap_or(path);
-    // Only exact path/basename hits from relationship Targets — never `ends_with("")`.
-    let listed = (!base.is_empty() && markup_targets.contains(base)) || markup_targets.contains(path);
+    // Exact path/basename hits from filtered relationship Targets force a markup scan
+    // (decode failure → refuse). Never treat an empty target as a hit.
+    let listed = (!base.is_empty() && markup_targets.contains(base)) || (!path.is_empty() && markup_targets.contains(path));
     if listed {
-        // Extensionless / collected Targets still need an XML sniff so binary media cannot be forced.
-        return markup_bytes_sniff(data);
+        return true;
     }
     markup_bytes_sniff(data)
 }
@@ -593,10 +593,11 @@ fn name_has_markup_extension(name_lower: &str) -> bool {
 }
 
 fn markup_bytes_sniff(data: &[u8]) -> bool {
-    if data.starts_with(b"<?xml") || data.starts_with(b"<Types") || data.starts_with(b"<Relationships") || data.starts_with(b"<") {
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
         return true;
     }
-    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+    let data = skip_utf8_bom_and_ascii_ws(data);
+    if data.starts_with(b"<?xml") || data.starts_with(b"<Types") || data.starts_with(b"<Relationships") || data.starts_with(b"<") {
         return true;
     }
     // UTF-16LE `<` / UTF-16BE `<`
@@ -604,6 +605,21 @@ fn markup_bytes_sniff(data: &[u8]) -> bool {
         return true;
     }
     false
+}
+
+fn skip_utf8_bom_and_ascii_ws(data: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    if data.len().saturating_sub(i) >= 3
+        && data.get(i).copied() == Some(0xEF)
+        && data.get(i.saturating_add(1)).copied() == Some(0xBB)
+        && data.get(i.saturating_add(2)).copied() == Some(0xBF)
+    {
+        i = i.saturating_add(3);
+    }
+    while matches!(data.get(i).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        i = i.saturating_add(1);
+    }
+    data.get(i..).unwrap_or(&[])
 }
 
 fn collect_relationship_targets(rels_xml: &str, out: &mut BTreeSet<String>) {
@@ -765,6 +781,10 @@ fn xml_has_unsafe_external_content(text: &str) -> bool {
 }
 
 /// True when `w:instrText` (or similar) element text carries external field opcodes.
+///
+/// Adjacent runs inside one complex field are concatenated with no inserted spaces
+/// (so `LI`+`NK` still matches). `w:fldChar` begin/separate/end resets the buffer so
+/// a prior `PAGE` field cannot merge into a later `LINK` as `PAGELINK`.
 fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
     let mut instr = String::new();
     let mut rest = xml;
@@ -797,6 +817,14 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
             return true;
         };
         let tag = after.get(..tag_end).unwrap_or_default();
+        if is_fld_char_element_start(tag) {
+            if field_instruction_buffer_is_unsafe(&instr) {
+                return true;
+            }
+            instr.clear();
+            rest = after.get(tag_end..).unwrap_or_default();
+            continue;
+        }
         if is_field_instruction_element_start(tag) {
             if is_self_closing_start(tag) {
                 rest = after.get(tag_end..).unwrap_or_default();
@@ -805,7 +833,7 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
             let following = after.get(tag_end..).unwrap_or_default();
             match split_field_instruction_element_body(following) {
                 Some((inner, next)) => {
-                    // OOXML concatenates adjacent `w:instrText` runs with no inserted whitespace.
+                    // Within one field, OOXML concatenates runs with no inserted whitespace.
                     instr.push_str(&decode_xml_char_refs(&xml_character_data(inner)));
                     rest = next;
                     continue;
@@ -819,16 +847,27 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
         }
         rest = after.get(tag_end..).unwrap_or_default();
     }
-    !instr.is_empty() && field_instruction_value_is_unsafe(&instr)
+    field_instruction_buffer_is_unsafe(&instr)
 }
 
-fn is_field_instruction_element_start(tag: &str) -> bool {
+fn field_instruction_buffer_is_unsafe(instr: &str) -> bool {
+    !instr.is_empty() && field_instruction_value_is_unsafe(instr)
+}
+
+fn local_element_name(tag: &str) -> String {
     let lower = tag.to_ascii_lowercase();
     let after_lt = lower.strip_prefix('<').unwrap_or(lower.as_str());
     let name_end = after_lt.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(after_lt.len());
     let qname = after_lt.get(..name_end).unwrap_or("");
-    let local = qname.rsplit(':').next().unwrap_or(qname);
-    local == "instrtext"
+    qname.rsplit(':').next().unwrap_or(qname).to_owned()
+}
+
+fn is_field_instruction_element_start(tag: &str) -> bool {
+    local_element_name(tag) == "instrtext"
+}
+
+fn is_fld_char_element_start(tag: &str) -> bool {
+    local_element_name(tag) == "fldchar"
 }
 
 /// Body of an `instrText` element and the remainder after its end tag.
@@ -2614,6 +2653,41 @@ mod tests {
     }
 
     #[test]
+    fn fld_char_boundaries_reset_instr_text_concatenation() {
+        // A prior PAGE field must not merge into LINK as PAGELINK across fldChar.
+        let page_then_link = r#"
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>PAGE</w:instrText>
+<w:fldChar w:fldCharType="separate"/>
+<w:fldChar w:fldCharType="end"/>
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>LI</w:instrText><w:instrText>NK Excel.Sheet.8 "C:\\secret.xlsx" "Sheet1!R1C1"</w:instrText>
+<w:fldChar w:fldCharType="end"/>
+"#;
+        assert!(field_instruction_element_text_is_unsafe(page_then_link));
+        assert!(xml_has_unsafe_external_content(&format!("<w:document>{page_then_link}</w:document>")));
+
+        // Benign PAGE alone must stay allowed.
+        let page_only = r#"
+<w:fldChar w:fldCharType="begin"/>
+<w:instrText>PAGE</w:instrText>
+<w:fldChar w:fldCharType="end"/>
+"#;
+        assert!(!field_instruction_element_text_is_unsafe(page_only));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(
+            &mut out,
+            &mut central,
+            "word/document.xml",
+            format!(r#"<?xml version="1.0"?><w:document>{page_then_link}</w:document>"#).as_bytes(),
+        );
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+    }
+
+    #[test]
     fn extensionless_markup_part_is_scanned() {
         let doc = br#"<?xml version="1.0"?><w:document><w:instrText> INCLUDETEXT "C:\secret.txt" </w:instrText></w:document>"#;
         let rels = br#"<?xml version="1.0"?><Relationships>
@@ -2634,6 +2708,47 @@ mod tests {
         let mut central2 = Vec::new();
         store_entry(&mut out2, &mut central2, "word/media/image1.png", &[0x89, b'P', b'N', b'G']);
         let zip2 = finish_zip(&mut out2, &mut central2, 1);
+        assert!(scrub_office_package(&zip2).is_some());
+    }
+
+    #[test]
+    fn listed_targets_force_markup_and_sniff_accepts_bom_ws() {
+        let targets = BTreeSet::from(["word/document".into(), "document".into()]);
+        // Listed relationship Targets force markup even when bytes do not sniff as XML.
+        assert!(part_is_markup("word/document", b"not-xml-but-listed", &targets));
+        assert!(!markup_bytes_sniff(b"not-xml-but-listed"));
+
+        // UTF-8 BOM and leading whitespace before <?xml / < must still sniff as markup.
+        let bom_xml = {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend(b"  \n<?xml version=\"1.0\"?><w:document><w:t>Hi</w:t></w:document>");
+            v
+        };
+        assert!(markup_bytes_sniff(&bom_xml));
+        assert!(part_is_markup("word/document", &bom_xml, &targets));
+
+        let ws_only = b"\r\n\t<a/>";
+        assert!(markup_bytes_sniff(ws_only));
+
+        // Extensionless related part with BOM + INCLUDETEXT must be scrubbed/refused.
+        let mut dangerous = vec![0xEF, 0xBB, 0xBF, b' ', b'\n'];
+        dangerous.extend(br#"<?xml version="1.0"?><w:document><w:instrText> INCLUDETEXT "C:\secret.txt" </w:instrText></w:document>"#);
+        let rels = br#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document"/>
+</Relationships>"#;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "_rels/.rels", rels);
+        store_entry(&mut out, &mut central, "word/document", &dangerous);
+        let zip = finish_zip(&mut out, &mut central, 2);
+        assert!(scrub_office_package(&zip).is_none());
+
+        // Benign BOM-prefixed extensionless markup still scrubs cleanly.
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "_rels/.rels", rels);
+        store_entry(&mut out2, &mut central2, "word/document", &bom_xml);
+        let zip2 = finish_zip(&mut out2, &mut central2, 2);
         assert!(scrub_office_package(&zip2).is_some());
     }
 
