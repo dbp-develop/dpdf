@@ -408,13 +408,96 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         // Scrub to UTF-8 (valid OOXML encoding); original may have been UTF-16.
-        let data = if is_rels { scrub_rels_xml(&text).into_bytes() } else { scrub_xml_external_urls(&text).into_bytes() };
+        let scrubbed = if is_rels { scrub_rels_xml(&text) } else { scrub_xml_external_urls(&text) };
+        let scrubbed = normalize_xml_declaration_encoding_to_utf8(&scrubbed);
+        let data = scrubbed.into_bytes();
         if package_text_still_dangerous(&String::from_utf8_lossy(&data)) {
             return None;
         }
         cleaned.push(Entry { name: entry.name, data });
     }
     Some(write_zip_store(&cleaned))
+}
+
+/// Rewrite any `encoding="UTF-16…"` in the XML declaration so rewritten UTF-8 bytes match.
+fn normalize_xml_declaration_encoding_to_utf8(xml: &str) -> String {
+    let bom_trimmed = xml.trim_start_matches(['\u{feff}', '\u{fffe}']);
+    let prefix_len = xml.len().saturating_sub(bom_trimmed.len());
+    let Some(after_pi) = bom_trimmed.strip_prefix("<?xml") else {
+        return xml.to_owned();
+    };
+    let Some(decl_end) = after_pi.find("?>") else {
+        return xml.to_owned();
+    };
+    let decl_body = after_pi.get(..decl_end).unwrap_or_default();
+    let tail = after_pi.get(decl_end.saturating_add(2)..).unwrap_or_default();
+    let Some(rewritten) = rewrite_utf16_encoding_attr(decl_body) else {
+        return xml.to_owned();
+    };
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(xml.get(..prefix_len).unwrap_or_default());
+    out.push_str("<?xml");
+    out.push_str(&rewritten);
+    out.push_str("?>");
+    out.push_str(tail);
+    out
+}
+
+/// Returns `Some` rewritten declaration body when a UTF-16 encoding attr was replaced with UTF-8.
+fn rewrite_utf16_encoding_attr(decl_body: &str) -> Option<String> {
+    let lower = decl_body.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower.get(search..)?.find("encoding") {
+        let name_at = search.saturating_add(rel);
+        // Word-boundary: previous char must not be name-continue.
+        if name_at > 0 {
+            let prev = decl_body.get(name_at.saturating_sub(1)..name_at)?.chars().next()?;
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == ':' || prev == '-' {
+                search = name_at.saturating_add(8);
+                continue;
+            }
+        }
+        // Walk `encoding` + optional space + `=` + optional space + quote + value + quote.
+        let mut idx = name_at.saturating_add(8);
+        while decl_body.as_bytes().get(idx).copied() == Some(b' ') || decl_body.as_bytes().get(idx).copied() == Some(b'\t') {
+            idx = idx.saturating_add(1);
+        }
+        if decl_body.as_bytes().get(idx).copied() != Some(b'=') {
+            search = name_at.saturating_add(8);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+        while decl_body.as_bytes().get(idx).copied() == Some(b' ') || decl_body.as_bytes().get(idx).copied() == Some(b'\t') {
+            idx = idx.saturating_add(1);
+        }
+        let quote = match decl_body.as_bytes().get(idx).copied() {
+            Some(b'"') => '"',
+            Some(b'\'') => '\'',
+            _ => {
+                search = name_at.saturating_add(8);
+                continue;
+            }
+        };
+        let value_start = idx.saturating_add(1);
+        let after_open = decl_body.get(value_start..)?;
+        let value_len = after_open.find(quote)?;
+        let value = after_open.get(..value_len)?;
+        if !value_is_utf16_encoding(value) {
+            return None;
+        }
+        let value_end = value_start.saturating_add(value_len);
+        let mut out = String::with_capacity(decl_body.len());
+        out.push_str(decl_body.get(..value_start)?);
+        out.push_str("UTF-8");
+        out.push_str(decl_body.get(value_end..)?);
+        return Some(out);
+    }
+    None
+}
+
+fn value_is_utf16_encoding(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    matches!(v.as_str(), "utf16" | "utf16le" | "utf16be" | "ucs2" | "unicode")
 }
 
 /// Decode OOXML markup as UTF-8 or UTF-16. Returns `None` when the part cannot be scanned safely.
@@ -484,22 +567,29 @@ fn utf16_nul_bias(data: &[u8], little_endian: bool) -> bool {
 
 /// True when this ZIP member should be treated as XML/rels markup for scrubbing.
 fn part_is_markup(name_lower: &str, data: &[u8], markup_targets: &BTreeSet<String>) -> bool {
-    if name_lower.ends_with(".rels")
+    if name_has_markup_extension(name_lower) {
+        return true;
+    }
+    let path = name_lower.trim_start_matches('/');
+    if path.is_empty() {
+        return markup_bytes_sniff(data);
+    }
+    let base = path.rsplit('/').next().unwrap_or(path);
+    // Only exact path/basename hits from relationship Targets — never `ends_with("")`.
+    let listed = (!base.is_empty() && markup_targets.contains(base)) || markup_targets.contains(path);
+    if listed {
+        // Extensionless / collected Targets still need an XML sniff so binary media cannot be forced.
+        return markup_bytes_sniff(data);
+    }
+    markup_bytes_sniff(data)
+}
+
+fn name_has_markup_extension(name_lower: &str) -> bool {
+    name_lower.ends_with(".rels")
         || name_lower.ends_with(".xml")
         || name_lower.ends_with(".rdf")
         || name_lower.ends_with(".vml")
         || name_lower.ends_with("[content_types].xml")
-    {
-        return true;
-    }
-    let base = name_lower.rsplit('/').next().unwrap_or(name_lower);
-    if markup_targets.contains(name_lower.trim_start_matches('/'))
-        || markup_targets.contains(base)
-        || markup_targets.iter().any(|t| name_lower.ends_with(t.as_str()) || t.ends_with(name_lower.trim_start_matches('/')))
-    {
-        return true;
-    }
-    markup_bytes_sniff(data)
 }
 
 fn markup_bytes_sniff(data: &[u8]) -> bool {
@@ -522,18 +612,100 @@ fn collect_relationship_targets(rels_xml: &str, out: &mut BTreeSet<String>) {
         if !(lower.contains("<relationship") || lower.contains(":relationship")) {
             return false;
         }
-        if let Some(target) = attr(tag, "Target") {
-            let t = decode_xml_char_refs(&target).replace('\\', "/");
-            let trimmed = t.trim().trim_start_matches('/');
-            if !trimmed.is_empty() {
-                out.insert(trimmed.to_ascii_lowercase());
-                if let Some(base) = trimmed.rsplit('/').next() {
-                    out.insert(base.to_ascii_lowercase());
-                }
-            }
+        let ty = attr(tag, "Type").map(|t| decode_xml_char_refs(&t));
+        let Some(target) = attr(tag, "Target") else {
+            return false;
+        };
+        let t = decode_xml_char_refs(&target).replace('\\', "/");
+        let trimmed = t.trim().trim_start_matches('/');
+        // Never insert "" (a trailing `/` Target) — `ends_with("")` would mark every part.
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !relationship_target_should_be_scanned_as_markup(trimmed, ty.as_deref()) {
+            return false;
+        }
+        out.insert(trimmed.to_ascii_lowercase());
+        if let Some(base) = trimmed.rsplit('/').next()
+            && !base.is_empty()
+        {
+            out.insert(base.to_ascii_lowercase());
         }
         false
     });
+}
+
+/// Only officeDocument / worksheet / theme / … markup Targets — not image/font/binary media.
+fn relationship_target_should_be_scanned_as_markup(target: &str, ty: Option<&str>) -> bool {
+    if let Some(ty) = ty {
+        let leaf = ty.rsplit('/').next().unwrap_or(ty).to_ascii_lowercase();
+        if relationship_type_is_binary_or_non_markup(&leaf) {
+            return false;
+        }
+    }
+    let base = target.rsplit('/').next().unwrap_or(target).to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    if name_has_binary_media_extension(&base) {
+        return false;
+    }
+    // Markup extensions, or extensionless part names (e.g. Target="word/document").
+    name_has_markup_extension(&base) || !base.contains('.')
+}
+
+fn relationship_type_is_binary_or_non_markup(type_leaf: &str) -> bool {
+    matches!(
+        type_leaf,
+        "image"
+            | "font"
+            | "audio"
+            | "video"
+            | "movie"
+            | "hyperlink"
+            | "oleobject"
+            | "oleobjectlink"
+            | "package"
+            | "control"
+            | "activexcontrol"
+            | "vbaproject"
+            | "vbadata"
+            | "printersettings"
+            | "thumbnail"
+            | "chartusershapes"
+            | "media"
+    ) || type_leaf.contains("activex")
+}
+
+fn name_has_binary_media_extension(name_lower: &str) -> bool {
+    matches!(
+        name_lower.rsplit('.').next().unwrap_or(""),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "emf"
+            | "wmf"
+            | "bin"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "avi"
+            | "mov"
+            | "pdf"
+            | "zip"
+    )
 }
 
 /// OLE/ActiveX/VBA/HTML/MHT/SVG anywhere in the package — not only under `/embeddings/`.
@@ -633,9 +805,7 @@ fn field_instruction_element_text_is_unsafe(xml: &str) -> bool {
             let following = after.get(tag_end..).unwrap_or_default();
             match split_field_instruction_element_body(following) {
                 Some((inner, next)) => {
-                    if !instr.is_empty() {
-                        instr.push(' ');
-                    }
+                    // OOXML concatenates adjacent `w:instrText` runs with no inserted whitespace.
                     instr.push_str(&decode_xml_char_refs(&xml_character_data(inner)));
                     rest = next;
                     continue;
@@ -2399,6 +2569,51 @@ mod tests {
     }
 
     #[test]
+    fn utf16_benign_markup_rewritten_with_utf8_declaration() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16" standalone="yes"?><w:document><w:t>Hello</w:t></w:document>"#;
+        assert_eq!(
+            normalize_xml_declaration_encoding_to_utf8(xml),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document><w:t>Hello</w:t></w:document>"#
+        );
+        assert_eq!(
+            normalize_xml_declaration_encoding_to_utf8(r#"<?xml version='1.0' encoding='utf-16le'?><a/>"#),
+            r#"<?xml version='1.0' encoding='UTF-8'?><a/>"#
+        );
+
+        let utf16 = utf16_le_xml(xml);
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", &utf16);
+        let zip = finish_zip(&mut out, &mut central, 1);
+        let scrubbed = scrub_office_package(&zip).expect("benign UTF-16 markup must scrub");
+        let entries = read_zip(&scrubbed);
+        let doc = entries.iter().find(|e| e.name == "word/document.xml").expect("document.xml");
+        let text = std::str::from_utf8(&doc.data).expect("rewritten as UTF-8");
+        assert!(text.starts_with(r#"<?xml version="1.0" encoding="UTF-8""#), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("utf-16"), "{text}");
+        assert!(text.contains("Hello"), "{text}");
+        assert!(!doc.data.starts_with(&[0xFF, 0xFE]), "must not keep UTF-16 BOM");
+    }
+
+    #[test]
+    fn split_instr_text_runs_concatenate_without_spaces() {
+        // OOXML may split an opcode across runs with no whitespace between them.
+        let split_link = r#"<w:instrText>LI</w:instrText><w:instrText>NK Excel.Sheet.8 "C:\\secret.xlsx" "Sheet1!R1C1"</w:instrText>"#;
+        let split_dde = r#"<w:instrText>D</w:instrText><w:instrText>DE MSExcel|C:\\Book1.xlsx!R1C1</w:instrText>"#;
+        let split_import = r#"<w:instrText>IMPO</w:instrText><w:instrText>RT "C:\\secret.txt"</w:instrText>"#;
+        assert!(field_instruction_element_text_is_unsafe(split_link));
+        assert!(field_instruction_element_text_is_unsafe(split_dde));
+        assert!(field_instruction_element_text_is_unsafe(split_import));
+        assert!(xml_has_unsafe_external_content(&format!("<w:document>{split_link}</w:document>")));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", format!(r#"<?xml version="1.0"?><w:document>{split_link}</w:document>"#).as_bytes());
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+    }
+
+    #[test]
     fn extensionless_markup_part_is_scanned() {
         let doc = br#"<?xml version="1.0"?><w:document><w:instrText> INCLUDETEXT "C:\secret.txt" </w:instrText></w:document>"#;
         let rels = br#"<?xml version="1.0"?><Relationships>
@@ -2420,6 +2635,45 @@ mod tests {
         store_entry(&mut out2, &mut central2, "word/media/image1.png", &[0x89, b'P', b'N', b'G']);
         let zip2 = finish_zip(&mut out2, &mut central2, 1);
         assert!(scrub_office_package(&zip2).is_some());
+    }
+
+    #[test]
+    fn image_relationship_targets_are_not_collected_as_markup() {
+        let mut targets = BTreeSet::new();
+        collect_relationship_targets(
+            r#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.ttf"/>
+<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/"/>
+</Relationships>"#,
+            &mut targets,
+        );
+        assert!(targets.contains("word/document.xml"), "{targets:?}");
+        assert!(targets.contains("document.xml"), "{targets:?}");
+        assert!(!targets.contains("media/image1.png"), "{targets:?}");
+        assert!(!targets.contains("image1.png"), "{targets:?}");
+        assert!(!targets.contains("fonts/font1.ttf"), "{targets:?}");
+        assert!(!targets.contains(""), "{targets:?}");
+        assert!(!targets.iter().any(|t| t.is_empty()), "{targets:?}");
+
+        // A package with a PNG related from document.xml.rels must scrub, not refuse.
+        let doc = br#"<?xml version="1.0"?><w:document><w:t>Hi</w:t></w:document>"#;
+        let doc_rels = br#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+</Relationships>"#;
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", doc);
+        store_entry(&mut out, &mut central, "word/_rels/document.xml.rels", doc_rels);
+        store_entry(&mut out, &mut central, "word/media/image1.png", &png);
+        let zip = finish_zip(&mut out, &mut central, 3);
+        assert!(scrub_office_package(&zip).is_some(), "valid package with image must scrub");
+
+        // Empty-string markup target must not mark every ZIP member as markup.
+        let empty: BTreeSet<String> = BTreeSet::from([String::new()]);
+        assert!(!part_is_markup("word/media/image1.png", &png, &empty));
     }
 
     #[test]
