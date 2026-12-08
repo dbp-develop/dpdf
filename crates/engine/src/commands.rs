@@ -229,8 +229,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("view.next_view", "Next view", None, Some(Shortcut::cmd("]")), Document, "chevron-right"),
     c("view.focus_page_input", "Go to page…", VIEW, Some(Shortcut::cmd_shift("N")), Document, "text-cursor-input"),
     // F6 / Shift+F6 cycle chrome regions (document, Tags rail, Accessibility rail, open panel,
-    // Home, left tools). They work while a text field has focus, so the keyboard is never stuck.
-    ct(
+    // Home, left tools). `c` keeps in_text true so F6 still runs after DocumentPage lands in the
+    // page-input TextEdit (`ct` would leave the shortcut to the field and strand navigation).
+    c(
         "view.focus_next_region",
         "Next keyboard region",
         VIEW,
@@ -238,7 +239,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         Nothing,
         "panels-top-left",
     ),
-    ct(
+    c(
         "view.focus_previous_region",
         "Previous keyboard region",
         VIEW,

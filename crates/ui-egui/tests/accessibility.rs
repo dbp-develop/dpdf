@@ -474,6 +474,27 @@ fn f6_then_shift_f6_returns_to_the_document_page_box() {
     assert!(page_input_focused(&h), "Shift+F6 returns to the page box");
 }
 
+#[test]
+fn f6_key_still_cycles_while_the_page_input_text_edit_has_focus() {
+    // Registry shortcuts skip in_text:false commands while a TextEdit is focused. DocumentPage
+    // lands in page-input, so F6 must be registered with in_text:true or navigation sticks.
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("notes.pdf", None, FIXTURE.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state_mut().execute("view.focus_next_region"));
+    h.run_steps(3);
+    assert!(page_input_focused(&h));
+    assert!(h.ctx.text_edit_focused(), "page-input is a TextEdit");
+    // Real key path through registry_shortcuts, not execute().
+    h.key_press(egui::Key::F6);
+    h.run_steps(4);
+    assert!(h.get_by_label("Tags").is_focused(), "F6 leaves the page box for the Tags rail");
+}
+
 fn page_input_focused(h: &Harness<'static, PdfCraftApp>) -> bool {
     let focused = h.ctx.memory(|m| m.focused());
     let view_id = h.state().views[0].id.0;
@@ -481,7 +502,7 @@ fn page_input_focused(h: &Harness<'static, PdfCraftApp>) -> bool {
 }
 
 #[test]
-fn alt_arrows_reorder_tags_from_the_keyboard() {
+fn alt_arrows_reorder_tags_while_a_tag_row_button_keeps_focus() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
@@ -491,13 +512,17 @@ fn alt_arrows_reorder_tags_from_the_keyboard() {
     h.run_steps(4);
     assert!(h.state_mut().execute("a11y.tags"));
     h.run_steps(2);
-    h.get_by_label("Photo · 8").click();
-    h.run_steps(1);
-    // Surrender any text-field focus so Alt+↑ reaches the panel accelerators.
-    if let Some(id) = h.ctx.memory(|m| m.focused()) {
-        h.ctx.memory_mut(|m| m.surrender_focus(id));
-    }
-    h.run_steps(1);
+    let row = h.get_by_label("Photo · 8");
+    row.click();
+    h.run_steps(2);
+    // Keep the selectable tag-row button focused: that is the real keyboard path. Surrendering
+    // focus (or focusing a TextEdit) would miss the egui_wants_keyboard_input / button case.
+    let row = h.get_by_label("Photo · 8");
+    row.focus();
+    h.run_steps(2);
+    assert!(h.get_by_label("Photo · 8").is_focused());
+    assert!(!h.ctx.text_edit_focused(), "a tag row is not a TextEdit");
+    assert!(h.ctx.egui_wants_keyboard_input(), "any focused widget makes egui want the keyboard");
     h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowUp);
     h.run_steps(3);
     let s = h.state();

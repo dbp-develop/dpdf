@@ -218,8 +218,9 @@ pub(crate) fn panel(
         }
     });
     let (mut earlier, mut later, mut artifact) = (false, false, false);
-    // Alt+↑ / Alt+↓ reorder siblings when the panel has the keyboard and a text field does not.
-    if can_edit && !dirty && !ui.ctx().egui_wants_keyboard_input() {
+    // Alt+↑ / Alt+↓ reorder siblings while the Tags panel owns focus. Skip only a real TextEdit
+    // (`egui_wants_keyboard_input` is true for any focused widget, including tag-row buttons).
+    if can_edit && !dirty && !ui.ctx().text_edit_focused() {
         let (up, down) = ui.input(|i| (i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp), i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown)));
         if up && before.is_some() {
             earlier = true;

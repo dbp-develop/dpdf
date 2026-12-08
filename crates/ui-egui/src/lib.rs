@@ -3261,6 +3261,8 @@ impl eframe::App for PdfCraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
+        // Drop F6 landings that target chrome no longer drawn (Read mode, Organize, docking, fullscreen).
+        self.prune_keyboard_focus();
         if self.full_screen && self.active.is_some() {
             // Full screen: the page, nothing else (Esc or ⌘L to leave).
             let t = theme::Tokens::get(&ctx);
