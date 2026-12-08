@@ -22,15 +22,14 @@ Layer L4. Create a PDF (Acrobat's Create a PDF tool), execution plan M10.2:
   (comment summaries, compare reports): such characters are written as `[U+XXXX]` and the first
   line says so (`ESCAPED_NOTE`).
 - `from_office(name, bytes)`: Word/Excel/PowerPoint/OpenDocument → PDF. Prefers a
-  LibreOffice/`soffice` sidecar on `PATH` for layout-preserving conversion (external process
-  only; AGPL is never linked). The sidecar is confined: private exclusive temp dir (Unix mode
-  `0700`), isolated `UserInstallation`, macros disabled, 60s timeout, and ZIP packages scrubbed
-  of external `file://` / OLE / linked-image relationships before conversion. Legacy `.doc` /
-  `.xls` / `.ppt` are not sent to LibreOffice (OLE cannot be scrubbed without an OS jail). When
-  a safe sidecar cannot be used, `.docx` falls back to a built-in OOXML reader that keeps
-  paragraphs, Heading 1/2, basic tables and PNG/JPEG images in reading order on US Letter pages
-  (Helvetica; characters outside WinAnsi become `[U+XXXX]`). Other formats without a safe
-  sidecar return a clear error.
+  LibreOffice/`soffice` sidecar on `PATH` for layout-preserving conversion of scrubbed
+  `.docx`/`.xlsx`/`.pptx` (external process only; AGPL is never linked). The sidecar is confined:
+  private exclusive temp dir (Unix mode `0700`), isolated `UserInstallation`, macros disabled,
+  link updates Never, 60s process-tree kill timeout, and fail-closed ZIP scrubbing (central
+  directory so data-descriptor archives work). Legacy `.doc`/`.xls`/`.ppt` and OpenDocument are
+  refused for the sidecar (no OS jail). When a safe sidecar cannot be used, `.docx` falls back to
+  a built-in OOXML reader (paragraphs, Heading 1/2, basic tables, PNG/JPEG on US Letter;
+  Helvetica; characters outside WinAnsi become `[U+XXXX]`). Other formats return a clear error.
 
 Every function returns a `pdfcraft_cos::Document`; the caller writes it.
 

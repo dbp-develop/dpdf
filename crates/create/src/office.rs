@@ -3,11 +3,10 @@
 //! Layout-preserving conversion uses a LibreOffice/`soffice` sidecar when it is on `PATH`
 //! (AGPL runs only as an external process). The sidecar is confined: private exclusive temp
 //! dir (mode `0700` on Unix), isolated `UserInstallation` profile, macros disabled via
-//! registry, process timeout, and ZIP-based packages scrubbed of external `file://` / OLE /
-//! linked-image relationships before conversion. Legacy binary `.doc`/`.xls`/`.ppt` are not
-//! sent to LibreOffice (OLE cannot be scrubbed safely without an OS jail). When a safe
-//! sidecar cannot be used, `.docx` falls back to a built-in OOXML reader that keeps
-//! paragraphs, basic tables and embedded images in reading order.
+//! registry, link updates set to Never, process-tree kill on timeout, and scrubbed `.docx` /
+//! `.xlsx` / `.pptx` packages (central-directory ZIP read so data-descriptor archives work).
+//! Legacy `.doc`/`.xls`/`.ppt` and OpenDocument are refused for the sidecar (no OS jail).
+//! When a safe sidecar cannot be used, `.docx` falls back to a built-in OOXML reader.
 
 use crate::zip_read::{Entry, read_zip};
 use crate::{CreateError, LETTER, add_image, add_page, embed, set_title};
@@ -24,8 +23,10 @@ use std::time::{Duration, Instant};
 /// `.docx` also has a built-in fallback).
 pub const OFFICE_EXTENSIONS: &[&str] = &["docx", "doc", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp"];
 
-/// ZIP-based Office packages we can scrub before handing to LibreOffice.
-const SCRUBBABLE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp"];
+/// OOXML packages we attempt to scrub before LibreOffice. OpenDocument is refused for the
+/// sidecar (links live in `content.xml` without `.rels`; string scrubbing cannot guarantee safety
+/// without an OS jail).
+const SCRUBBABLE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx"];
 
 /// How long a LibreOffice child may run before it is killed.
 const LIBREOFFICE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,64 +45,59 @@ pub fn from_office(name: &str, bytes: &[u8]) -> Result<Document, CreateError> {
     let lower = name.to_ascii_lowercase();
     // Prefer a confined LibreOffice sidecar when it can be configured safely.
     match libreoffice_pdf(name, bytes) {
-        Ok(Some(pdf)) => {
-            return Document::open(std::sync::Arc::new(pdf))
-                .map_err(|e| CreateError::Invalid(format!("{name}: LibreOffice wrote a PDF that could not be opened ({e})")));
-        }
-        Ok(None) => {}
-        Err(e) => {
-            // Sidecar misbehaved: prefer the built-in .docx path over failing hard.
-            if !lower.ends_with(".docx") {
-                return Err(e);
+        Ok(Some(pdf)) => Document::open(std::sync::Arc::new(pdf))
+            .map_err(|e| CreateError::Invalid(format!("{name}: LibreOffice wrote a PDF that could not be opened ({e})"))),
+        Ok(None) => {
+            // LibreOffice binary missing.
+            if lower.ends_with(".docx") {
+                from_docx(name, bytes)
+            } else {
+                Err(CreateError::Invalid(format!("{name}: install LibreOffice (soffice on PATH) to convert .docx/.xlsx/.pptx, or use a .docx")))
             }
         }
+        Err(e) => {
+            // Sidecar refused or failed: prefer the built-in .docx path over failing hard.
+            if lower.ends_with(".docx") { from_docx(name, bytes) } else { Err(e) }
+        }
     }
-    if lower.ends_with(".docx") {
-        return from_docx(name, bytes);
-    }
-    Err(CreateError::Invalid(format!(
-        "{name}: install LibreOffice (soffice on PATH) to convert scrubbed Open XML / OpenDocument files, or use a .docx"
-    )))
 }
 
-/// PDF bytes from LibreOffice, or `Ok(None)` when the sidecar is absent or cannot be run safely.
+/// PDF bytes from LibreOffice.
+/// `Ok(None)` only when the binary is absent; refusals and failures are `Err` with a clear reason.
 fn libreoffice_pdf(name: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, CreateError> {
+    let ext = name.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
+    let ext = if OFFICE_EXTENSIONS.contains(&ext.as_str()) { ext } else { "docx".into() };
+    // Refuse unsafe formats before probing PATH so errors do not say "install LibreOffice".
+    if matches!(ext.as_str(), "doc" | "xls" | "ppt") {
+        return Err(CreateError::Invalid(format!(
+            "{name}: legacy .{ext} cannot be converted safely without an OS-level LibreOffice jail; save as .docx/.xlsx/.pptx or use a .docx"
+        )));
+    }
+    if matches!(ext.as_str(), "odt" | "ods" | "odp") {
+        return Err(CreateError::Invalid(format!(
+            "{name}: OpenDocument .{ext} is not converted via LibreOffice here (external links cannot be scrubbed safely); export as .docx/.xlsx/.pptx or use a .docx"
+        )));
+    }
+    if !SCRUBBABLE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(CreateError::Invalid(format!("{name}: this Office format is not supported for conversion")));
+    }
     let Some(cmd) = find_libreoffice() else {
         return Ok(None);
     };
-    let ext = name.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
-    let ext = if OFFICE_EXTENSIONS.contains(&ext.as_str()) { ext } else { "docx".into() };
-    // Legacy OLE binaries can pull arbitrary filesystem paths; refuse the sidecar without an OS jail.
-    if !SCRUBBABLE_EXTENSIONS.contains(&ext.as_str()) {
-        return Ok(None);
-    }
-    let staged = match scrub_office_package(bytes) {
-        Some(clean) => clean,
-        None => {
-            // Unreadable as a ZIP package — do not hand opaque bytes to LibreOffice.
-            return Ok(None);
-        }
-    };
+    let staged = scrub_office_package(bytes)
+        .ok_or_else(|| CreateError::Invalid(format!("{name}: the Office package could not be read or scrubbed safely for LibreOffice conversion")))?;
 
-    let dir = match PrivateTempDir::new("office") {
-        Ok(d) => d,
-        Err(_) => return Ok(None),
-    };
+    let dir =
+        PrivateTempDir::new("office").map_err(|e| CreateError::Invalid(format!("{name}: could not create a private staging directory ({e})")))?;
     let profile = dir.path().join("profile");
-    if prepare_libreoffice_profile(&profile).is_err() {
-        return Ok(None);
-    }
-    let Ok(profile_url) = user_installation_url(&profile) else {
-        return Ok(None);
-    };
+    prepare_libreoffice_profile(&profile)?;
+    let profile_url = user_installation_url(&profile)?;
 
     let input = dir.path().join(format!("in.{ext}"));
-    if std::fs::write(&input, &staged).is_err() {
-        return Ok(None);
-    }
+    std::fs::write(&input, &staged).map_err(|e| CreateError::Invalid(format!("{name}: could not stage the file ({e})")))?;
 
     let user_install = format!("-env:UserInstallation={profile_url}");
-    let mut child = match std::process::Command::new(&cmd)
+    let mut child = std::process::Command::new(&cmd)
         .arg(&user_install)
         .args(["--headless", "--nologo", "--nolockcheck", "--norestore", "--nodefault", "--nofirststartwizard", "--convert-to", "pdf", "--outdir"])
         .arg(dir.path())
@@ -110,10 +106,7 @@ fn libreoffice_pdf(name: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, CreateEr
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
+        .map_err(|e| CreateError::Invalid(format!("{name}: could not start LibreOffice ({e})")))?;
 
     let status = match wait_with_timeout(&mut child, LIBREOFFICE_TIMEOUT) {
         Ok(status) => status,
@@ -247,14 +240,14 @@ fn prepare_libreoffice_profile(profile: &Path) -> Result<(), CreateError> {
     let user = profile.join("user");
     create_private_dir(profile).map_err(|e| CreateError::Invalid(format!("could not create LibreOffice profile ({e})")))?;
     create_private_dir(&user).map_err(|e| CreateError::Invalid(format!("could not create LibreOffice profile ({e})")))?;
-    // MacroSecurityLevel 3 = Very High (macros from trusted locations only; none are trusted here).
-    // Also refuse to update linked fields/documents from the network or filesystem.
+    // MacroSecurityLevel 3 = Very High; Link 0 = Never update links; block untrusted referers.
     let xcu = r#"<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
-<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="WarningObjects" oor:op="fuse"><value>true</value></prop></item>
-<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>1</value></prop></item>
-<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Net"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
 </oor:items>
 "#;
     std::fs::write(user.join("registrymodifications.xcu"), xcu)
@@ -316,13 +309,59 @@ fn wait_with_timeout(child: &mut std::process::Child, limit: Duration) -> Result
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_libreoffice_tree(child);
                 let _ = child.wait();
                 return Err(WaitErr::Timeout);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(WaitErr::Io(e)),
         }
+    }
+}
+
+/// Kill the soffice wrapper and any `soffice.bin` children (Unix process tree via /proc).
+fn kill_libreoffice_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        kill_unix_descendants(pid);
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn kill_unix_descendants(root: u32) {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let mut children = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(pid_str) = name.to_str() else { continue };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == root {
+            continue;
+        }
+        let stat_path = format!("/proc/{pid}/stat");
+        let Ok(stat) = std::fs::read_to_string(&stat_path) else { continue };
+        // `/proc/pid/stat`: after the comm in parentheses, fields are "state ppid ..."
+        let Some(close) = stat.rfind(')') else { continue };
+        let after = stat.get(close + 1..).unwrap_or_default().trim_start();
+        let mut fields = after.split_whitespace();
+        let _state = fields.next();
+        let Some(ppid_s) = fields.next() else { continue };
+        let Ok(ppid) = ppid_s.parse::<u32>() else { continue };
+        if ppid == root {
+            children.push(pid);
+        }
+    }
+    for child_pid in children {
+        kill_unix_descendants(child_pid);
+        let _ = std::process::Command::new("kill").args(["-KILL", &child_pid.to_string()]).status();
     }
 }
 
@@ -338,13 +377,13 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
         let name_lower = entry.name.to_ascii_lowercase();
         let data = if name_lower.ends_with(".rels") {
             scrub_rels_xml(&String::from_utf8_lossy(&entry.data)).into_bytes()
-        } else if name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") {
+        } else if name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml") {
             scrub_xml_external_urls(&String::from_utf8_lossy(&entry.data)).into_bytes()
         } else {
             entry.data
         };
         // Fail closed: refuse the LibreOffice path if a residual escape survives scrubbing.
-        if (name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf"))
+        if (name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml"))
             && package_text_still_dangerous(&String::from_utf8_lossy(&data))
         {
             return None;
@@ -356,33 +395,44 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// True when scrubbed XML/rels still look able to reach outside the package.
 fn package_text_still_dangerous(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let decoded = decode_xml_char_refs(text);
+    let lower = decoded.to_ascii_lowercase();
     if lower.contains("file:") || lower.contains("smb:") || lower.contains("targetmode=\"external\"") || lower.contains("targetmode='external'") {
         return true;
     }
-    // Absolute or parent-segment href/Target values that escaped the attribute scrubber.
-    for key in ["href=", "target=", "xlink:href="] {
-        let mut rest = lower.as_str();
-        while let Some(at) = rest.find(key) {
-            let after = rest.get(at + key.len()..).unwrap_or_default();
-            let quote = after.chars().next();
-            if quote != Some('"') && quote != Some('\'') {
-                rest = after;
-                continue;
-            }
-            let q = quote.unwrap_or('"');
-            let body = after.get(1..).unwrap_or_default();
-            let Some(end) = body.find(q) else {
-                return true;
-            };
-            let value = body.get(..end).unwrap_or_default();
-            if filesystem_url(value) || target_is_external(value) {
-                return true;
-            }
-            rest = body.get(end + 1..).unwrap_or_default();
+    // Absolute / parent-escape / scheme href-like values that escaped the attribute scrubber.
+    let mut rest = decoded.as_str();
+    while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
+        let name = attr_name_before(rest, eq_at).to_ascii_lowercase();
+        let after_eq = rest.get(eq_at..).unwrap_or_default();
+        let value_start = after_eq.find(quote).map(|i| i + 1).unwrap_or(1);
+        let body = after_eq.get(value_start..).unwrap_or_default();
+        let Some(end) = body.find(quote) else {
+            return true;
+        };
+        let value = decode_xml_char_refs(body.get(..end).unwrap_or_default());
+        if is_linkish_attr(&name) && (filesystem_url(&value) || target_is_external(&value) || http_url(&value)) {
+            return true;
         }
+        if !is_xmlns_attr(&name) && filesystem_url(&value) {
+            return true;
+        }
+        rest = body.get(end + 1..).unwrap_or_default();
     }
     false
+}
+
+fn is_linkish_attr(name: &str) -> bool {
+    name == "href" || name == "target" || name.ends_with(":href") || name.ends_with(":target") || name == "src" || name.ends_with(":src")
+}
+
+fn is_xmlns_attr(name: &str) -> bool {
+    name == "xmlns" || name.starts_with("xmlns:")
+}
+
+fn http_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("http:") || lower.starts_with("https:")
 }
 
 fn scrub_rels_xml(xml: &str) -> String {
@@ -394,8 +444,8 @@ fn scrub_rels_xml(xml: &str) -> String {
         let (elem, next) = match split_relationship_element(from) {
             Some(pair) => pair,
             None => {
-                // Malformed remainder: drop it rather than keep an external target.
-                break;
+                // Malformed remainder: drop everything from here (do not append `rest`).
+                return out;
             }
         };
         if !relationship_is_external(elem) {
@@ -407,34 +457,133 @@ fn scrub_rels_xml(xml: &str) -> String {
     out
 }
 
-/// Start of a `Relationship` element: `<Relationship` then whitespace, `/`, or `>`.
+/// Start of a `Relationship` / `prefix:Relationship` element.
 fn find_relationship_element_start(rest: &str) -> Option<usize> {
     let mut search = rest;
     let mut base = 0usize;
-    while let Some(at) = search.find("<Relationship") {
+    while let Some(at) = search.find("Relationship") {
         let abs = base.saturating_add(at);
-        let after = rest.get(abs.saturating_add("<Relationship".len())..).unwrap_or_default();
+        let before = rest.get(..abs).unwrap_or_default();
+        let tag_start = if before.ends_with('<') {
+            abs.saturating_sub(1)
+        } else if let Some(colon_at) = before.rfind(':') {
+            let prefix = before.get(colon_at + 1..).unwrap_or_default();
+            if !prefix.is_empty() {
+                base = abs.saturating_add(12);
+                search = rest.get(base..).unwrap_or_default();
+                continue;
+            }
+            let head = before.get(..colon_at).unwrap_or_default();
+            let Some(lt) = head.rfind('<') else {
+                base = abs.saturating_add(12);
+                search = rest.get(base..).unwrap_or_default();
+                continue;
+            };
+            let name = head.get(lt + 1..).unwrap_or_default();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+                base = abs.saturating_add(12);
+                search = rest.get(base..).unwrap_or_default();
+                continue;
+            }
+            lt
+        } else {
+            base = abs.saturating_add(12);
+            search = rest.get(base..).unwrap_or_default();
+            continue;
+        };
+        let after = rest.get(abs.saturating_add("Relationship".len())..).unwrap_or_default();
         if after.starts_with(|c: char| c.is_whitespace()) || after.starts_with('/') || after.starts_with('>') {
-            return Some(abs);
+            return Some(tag_start);
         }
-        base = abs.saturating_add("<Relationship".len());
+        base = abs.saturating_add("Relationship".len());
         search = rest.get(base..).unwrap_or_default();
     }
     None
 }
 
 fn split_relationship_element(from: &str) -> Option<(&str, &str)> {
-    if let Some(end) = from.find("/>") {
-        let end = end.saturating_add(2);
-        return Some((from.get(..end)?, from.get(end..)?));
+    let end_start = end_of_start_tag(from)?;
+    let head = from.get(..end_start)?;
+    if is_self_closing_start(head) {
+        return Some((head, from.get(end_start..)?));
     }
-    // Allow whitespace before the final `>` of a closing tag: `</Relationship >`.
-    let close = "</Relationship";
-    let at = from.find(close)?;
-    let after = from.get(at + close.len()..)?;
-    let gt = after.find('>')?;
-    let end = at.saturating_add(close.len()).saturating_add(gt).saturating_add(1);
-    Some((from.get(..end)?, from.get(end..)?))
+    // Find `</…Relationship…>` allowing an optional namespace prefix.
+    let mut search_from = end_start;
+    while let Some(rel_at) = from.get(search_from..)?.find("Relationship") {
+        let abs = search_from.saturating_add(rel_at);
+        let before = from.get(..abs).unwrap_or_default();
+        if let Some(lt) = before.rfind("</") {
+            let between = before.get(lt + 2..).unwrap_or_default();
+            let prefix_ok = between.is_empty()
+                || (between.ends_with(':')
+                    && between
+                        .get(..between.len().saturating_sub(1))
+                        .unwrap_or_default()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')));
+            if prefix_ok {
+                let after = from.get(abs + "Relationship".len()..)?;
+                if let Some(gt) = after.find('>') {
+                    let end = abs.saturating_add("Relationship".len()).saturating_add(gt).saturating_add(1);
+                    return Some((from.get(..end)?, from.get(end..)?));
+                }
+            }
+        }
+        search_from = abs.saturating_add("Relationship".len());
+    }
+    None
+}
+
+fn is_self_closing_start(head: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let bytes = head.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = *bytes.get(i).unwrap_or(&0) as char;
+        if let Some(q) = in_quote {
+            if c == q {
+                in_quote = None;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_quote = Some(c);
+                i = i.saturating_add(1);
+            }
+            '/' if bytes.get(i + 1) == Some(&b'>') => return true,
+            _ => i = i.saturating_add(1),
+        }
+    }
+    false
+}
+
+/// Index just past the end of the start tag, respecting quotes (so `/>` inside values is ignored).
+fn end_of_start_tag(from: &str) -> Option<usize> {
+    let mut in_quote: Option<char> = None;
+    let bytes = from.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = *bytes.get(i)? as char;
+        if let Some(q) = in_quote {
+            if c == q {
+                in_quote = None;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_quote = Some(c);
+                i = i.saturating_add(1);
+            }
+            '/' if bytes.get(i + 1) == Some(&b'>') => return Some(i.saturating_add(2)),
+            '>' => return Some(i.saturating_add(1)),
+            _ => i = i.saturating_add(1),
+        }
+    }
+    None
 }
 
 fn relationship_is_external(elem: &str) -> bool {
@@ -445,7 +594,7 @@ fn relationship_is_external(elem: &str) -> bool {
     let Some(target) = attr(elem, "Target") else {
         return false;
     };
-    target_is_external(&target)
+    target_is_external(&decode_xml_char_refs(&target))
 }
 
 fn target_is_external(target: &str) -> bool {
@@ -464,10 +613,7 @@ fn target_is_external(target: &str) -> bool {
     {
         return true;
     }
-    if path_escapes_package(&lower) {
-        return true;
-    }
-    false
+    path_escapes_package(&lower)
 }
 
 /// Absolute paths, drive letters, UNC, or any `..` segment (fail closed on package escapes).
@@ -485,50 +631,116 @@ fn path_escapes_package(lower: &str) -> bool {
 fn scrub_xml_external_urls(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    // Blank double- or single-quoted attribute values that escape the package. Leave bare
-    // `http(s):` xmlns values alone unless they are also path escapes (they are not).
-    while let Some((eq_at, quote)) = find_next_attr_quote(rest) {
-        let after_eq = rest.get(eq_at + 2..).unwrap_or_default();
-        let Some(end) = after_eq.find(quote) else {
+    while let Some((eq_at, quote)) = find_next_attr_assignment(rest) {
+        let name = attr_name_before(rest, eq_at);
+        let after = rest.get(eq_at..).unwrap_or_default();
+        // `eq_at` points at `=`; skip `=` and optional whitespace already consumed by finder → value quote.
+        let Some(qpos) = after.find(quote) else {
             out.push_str(rest);
             return out;
         };
-        let value = after_eq.get(..end).unwrap_or_default();
-        out.push_str(rest.get(..eq_at + 2).unwrap_or_default());
-        if filesystem_url(value) {
-            // Drop the value so LibreOffice cannot follow it.
+        let value_start = qpos.saturating_add(1);
+        let body = after.get(value_start..).unwrap_or_default();
+        let Some(end) = body.find(quote) else {
+            out.push_str(rest);
+            return out;
+        };
+        let raw_value = body.get(..end).unwrap_or_default();
+        let decoded = decode_xml_char_refs(raw_value);
+        out.push_str(rest.get(..eq_at.saturating_add(qpos).saturating_add(1)).unwrap_or_default());
+        let name_l = name.to_ascii_lowercase();
+        let drop = if is_xmlns_attr(&name_l) {
+            false
+        } else if is_linkish_attr(&name_l) {
+            filesystem_url(&decoded) || target_is_external(&decoded) || http_url(&decoded)
         } else {
-            out.push_str(value);
+            filesystem_url(&decoded)
+        };
+        if !drop {
+            out.push_str(raw_value);
         }
         out.push(quote);
-        rest = after_eq.get(end + 1..).unwrap_or_default();
+        rest = body.get(end + 1..).unwrap_or_default();
     }
     out.push_str(rest);
     out
 }
 
-fn find_next_attr_quote(rest: &str) -> Option<(usize, char)> {
-    let d = rest.find("=\"");
-    let s = rest.find("='");
-    match (d, s) {
-        (Some(a), Some(b)) if a <= b => Some((a, '"')),
-        (Some(_), Some(b)) => Some((b, '\'')),
-        (Some(a), None) => Some((a, '"')),
-        (None, Some(b)) => Some((b, '\'')),
-        (None, None) => None,
+/// Next `=` that begins a quoted attribute value, allowing whitespace around `=`.
+/// Returns `(index_of_equals, quote_char)`.
+fn find_next_attr_assignment(rest: &str) -> Option<(usize, char)> {
+    let mut i = 0usize;
+    while i < rest.len() {
+        let eq_rel = rest.get(i..)?.find('=')?;
+        let eq_at = i.saturating_add(eq_rel);
+        let after = rest.get(eq_at + 1..).unwrap_or_default().trim_start();
+        let quote = after.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            // Ensure this looks like an attribute (name chars before optional whitespace before `=`).
+            if !attr_name_before(rest, eq_at).is_empty() {
+                return Some((eq_at, quote));
+            }
+        }
+        i = eq_at.saturating_add(1);
+    }
+    None
+}
+
+fn attr_name_before(rest: &str, eq_at: usize) -> &str {
+    let before = rest.get(..eq_at).unwrap_or_default();
+    let trimmed = before.trim_end_matches(|c: char| c.is_whitespace());
+    let start = trimmed.rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))).map(|i| i + 1).unwrap_or(0);
+    trimmed.get(start..).unwrap_or_default()
+}
+
+/// Decode `&#…;`, `&#x…;`, and the five built-in XML entities in attribute values.
+fn decode_xml_char_refs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or_default());
+        let after = rest.get(amp..).unwrap_or_default();
+        if let Some(semi) = after.find(';') {
+            let entity = after.get(..semi + 1).unwrap_or_default();
+            if let Some(ch) = decode_one_entity(entity) {
+                out.push(ch);
+                rest = after.get(semi + 1..).unwrap_or_default();
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after.get(1..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_one_entity(entity: &str) -> Option<char> {
+    match entity {
+        "&amp;" => Some('&'),
+        "&lt;" => Some('<'),
+        "&gt;" => Some('>'),
+        "&quot;" => Some('"'),
+        "&apos;" => Some('\''),
+        _ if entity.starts_with("&#x") || entity.starts_with("&#X") => {
+            let hex = entity.get(3..entity.len().saturating_sub(1))?;
+            let code = u32::from_str_radix(hex, 16).ok()?;
+            char::from_u32(code)
+        }
+        _ if entity.starts_with("&#") => {
+            let num = entity.get(2..entity.len().saturating_sub(1))?;
+            let code = num.parse::<u32>().ok()?;
+            char::from_u32(code)
+        }
+        _ => None,
     }
 }
 
 /// Filesystem / package-escape targets (aligned with [`target_is_external`] path rules).
-/// Does not treat plain `http(s):` as dangerous so OOXML `xmlns` survives.
 fn filesystem_url(value: &str) -> bool {
     let lower = value.trim().to_ascii_lowercase();
     if lower.starts_with("file:") || lower.starts_with("smb:") || lower.starts_with("ftp:") {
         return true;
-    }
-    // http(s) with a host is not a local filesystem escape; xmlns uses these.
-    if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") {
-        return false;
     }
     path_escapes_package(&lower) || lower.starts_with("//")
 }
@@ -660,14 +872,26 @@ fn parse_rels(bytes: &[u8]) -> BTreeMap<String, String> {
 }
 
 fn attr(chunk: &str, name: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let key = format!("{name}={quote}");
-        if let Some(at) = chunk.find(&key) {
-            let start = at.saturating_add(key.len());
-            let rest = chunk.get(start..)?;
-            let end = rest.find(quote)?;
-            return Some(rest.get(..end)?.to_string());
+    let mut search = chunk;
+    let mut base = 0usize;
+    while let Some(at) = search.find(name) {
+        let abs = base.saturating_add(at);
+        let before_ok = abs == 0 || chunk.as_bytes().get(abs.saturating_sub(1)).is_some_and(|b| b.is_ascii_whitespace() || *b == b'<' || *b == b':');
+        let after_name = chunk.get(abs + name.len()..)?;
+        if before_ok {
+            let trimmed = after_name.trim_start_matches(|c: char| c.is_whitespace());
+            if let Some(rest) = trimmed.strip_prefix('=') {
+                let rest = rest.trim_start_matches(|c: char| c.is_whitespace());
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let body = rest.get(1..)?;
+                    let end = body.find(quote)?;
+                    return Some(body.get(..end)?.to_string());
+                }
+            }
         }
+        base = abs.saturating_add(name.len());
+        search = chunk.get(base..).unwrap_or_default();
     }
     None
 }
@@ -1264,9 +1488,11 @@ file:///etc/passwd
     fn legacy_ole_extensions_are_not_scrubbable_for_sidecar() {
         assert!(SCRUBBABLE_EXTENSIONS.contains(&"docx"));
         assert!(SCRUBBABLE_EXTENSIONS.contains(&"xlsx"));
+        assert!(SCRUBBABLE_EXTENSIONS.contains(&"pptx"));
         assert!(!SCRUBBABLE_EXTENSIONS.contains(&"doc"));
         assert!(!SCRUBBABLE_EXTENSIONS.contains(&"xls"));
         assert!(!SCRUBBABLE_EXTENSIONS.contains(&"ppt"));
+        assert!(!SCRUBBABLE_EXTENSIONS.contains(&"odt"));
     }
 
     #[test]
@@ -1282,7 +1508,79 @@ file:///etc/passwd
         assert!(filesystem_url("/etc/passwd"));
         assert!(filesystem_url("../escape.bin"));
         assert!(filesystem_url("file:///tmp/x"));
-        assert!(!filesystem_url("http://schemas.openxmlformats.org/package/2006/relationships"));
         assert!(!filesystem_url("Pictures/image.png"));
+    }
+
+    #[test]
+    fn scrub_drops_malformed_relationship_remainder() {
+        let rels = r#"<?xml version="1.0"?>
+<Relationships>
+<Relationship Id="rId1" Type="http://example/rel" Target="media/ok.png"/>
+<Relationship Id="rIdBroken" Target="file:///etc/passwd"
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(scrubbed.contains("media/ok.png"), "{scrubbed}");
+        assert!(!scrubbed.contains("file:"), "{scrubbed}");
+        assert!(!scrubbed.contains("rIdBroken"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_handles_namespaced_relationship_and_char_refs() {
+        let rels = r#"<?xml version="1.0"?>
+<Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">
+<r:Relationship Id="rId1" Type="http://example/rel" Target="media/ok.png"/>
+<r:Relationship Id="rId2" Type="http://example/rel" Target="&#x2f;etc&#x2f;passwd"/>
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(scrubbed.contains("media/ok.png"), "{scrubbed}");
+        assert!(!scrubbed.contains("passwd"), "{scrubbed}");
+        assert!(!scrubbed.contains("rId2"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_xml_blanks_href_http_but_keeps_xmlns() {
+        let xml = r#"<draw xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="https://evil.example/x" keep="Pictures/ok.png"/>"#;
+        let scrubbed = scrub_xml_external_urls(xml);
+        assert!(scrubbed.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""), "{scrubbed}");
+        assert!(!scrubbed.contains("evil.example"), "{scrubbed}");
+        assert!(scrubbed.contains("keep=\"Pictures/ok.png\""), "{scrubbed}");
+    }
+
+    #[test]
+    fn attr_allows_whitespace_around_equals_and_single_quotes() {
+        let elem = r#"<Relationship Id = 'rId1' Target = "/etc/passwd" />"#;
+        assert_eq!(attr(elem, "Id").as_deref(), Some("rId1"));
+        assert_eq!(attr(elem, "Target").as_deref(), Some("/etc/passwd"));
+        assert!(relationship_is_external(elem));
+    }
+
+    #[test]
+    fn legacy_ole_error_does_not_say_install_libreoffice() {
+        let err = from_office("legacy.doc", b"not a zip").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("legacy"), "{msg}");
+        assert!(msg.contains("jail") || msg.contains("docx"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("install libreoffice"), "{msg}");
+    }
+
+    #[test]
+    fn opendocument_error_does_not_say_install_libreoffice() {
+        let err = from_office("note.odt", b"PK\x03\x04").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("OpenDocument") || msg.contains("odt"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("install libreoffice"), "{msg}");
+    }
+
+    #[test]
+    fn writer_profile_sets_link_update_never() {
+        let dir = PrivateTempDir::new("profile-test").unwrap();
+        let profile = dir.path().join("lo");
+        prepare_libreoffice_profile(&profile).unwrap();
+        let xcu = std::fs::read_to_string(profile.join("user/registrymodifications.xcu")).unwrap();
+        assert!(xcu.contains("MacroSecurityLevel"));
+        assert!(xcu.contains("DisableMacrosExecution"));
+        assert!(xcu.contains("BlockUntrustedRefererLinks"));
+        assert!(xcu.contains("<value>0</value>"), "Link must be Never (0): {xcu}");
+        assert!(!xcu.contains("WarningObjects"), "{xcu}");
     }
 }
