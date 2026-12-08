@@ -1,6 +1,6 @@
 # Where PdfCraft falls short of Acrobat Pro
 
-> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: Office→PDF partial via LibreOffice sidecar and built-in `.docx`; Word export keeps font hints and multi-column positions) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-15 · **Last updated:** 2026-10-15 · **Change:** minor (gap 12: reading order is scored, not just word F1) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-14 · **Last updated:** 2026-10-14 · **Change:** minor (M1: raw-deflate fallback preserves decoding-limit errors; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-12 · **Last updated:** 2026-10-13 · **Change:** minor (gap 14: Vietnamese catalog shipped; Hindi/Indonesian/Korean and Arabic RTL remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -166,13 +166,13 @@ update the numbers.
 - **Missing:** Word export exact font/vector/paint-order fidelity; Excel export; creating PDFs from
   HTML, web pages and PostScript; SVG/XML/EPS/PS/JPEG 2000 export. Built-in Office→PDF without
   LibreOffice still covers only `.docx` (paragraphs, basic tables, images), not Excel/PowerPoint
-  geometry.
-- **Evidence:** `create.from-office` partial (LibreOffice sidecar when on PATH; built-in `.docx`
-  fallback with automation evidence); `create.export-docx` partial; the synthetic invoice
-  regression for [#773](https://github.com/storytold/pdfcraft/issues/773) covers absent inferred
-  borders, floating watermark text and per-page section sizes; Word export now also keeps
-  `/BaseFont` family hints and positions tall multi-column pages. Exact installed-font matching,
-  vector rules and broader layout fidelity remain incomplete;
+  geometry. Legacy `.doc`/`.xls`/`.ppt` need an OS jail before a LibreOffice path is safe.
+- **Evidence:** `create.from-office` partial (confined LibreOffice sidecar when on PATH with
+  scrubbed ZIP packages; built-in `.docx` fallback with automation evidence); `create.export-docx`
+  partial; the synthetic invoice regression for [#773](https://github.com/storytold/pdfcraft/issues/773)
+  covers absent inferred borders, floating watermark text and per-page section sizes; Word export
+  now also keeps `/BaseFont` family hints and positions tall multi-column pages. Exact
+  installed-font matching, vector rules and broader layout fidelity remain incomplete;
   `create.export-xlsx` and `create.from-html` planned; `create.export-pptx` partial.
 - **Impact:** "Export PDF" and "Create PDF" are two of Acrobat's most used tools.
 - **Gate:** lossy or missing sub-cases of the convert-and-share workflow (partial, not blocking).

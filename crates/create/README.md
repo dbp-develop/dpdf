@@ -23,10 +23,14 @@ Layer L4. Create a PDF (Acrobat's Create a PDF tool), execution plan M10.2:
   line says so (`ESCAPED_NOTE`).
 - `from_office(name, bytes)`: Word/Excel/PowerPoint/OpenDocument → PDF. Prefers a
   LibreOffice/`soffice` sidecar on `PATH` for layout-preserving conversion (external process
-  only; AGPL is never linked). When LibreOffice is absent, `.docx` falls back to a built-in
-  OOXML reader that keeps paragraphs, Heading 1/2, basic tables and PNG/JPEG images in
-  reading order on US Letter pages (Helvetica; characters outside WinAnsi become `[U+XXXX]`).
-  Other Office formats without LibreOffice return a clear error.
+  only; AGPL is never linked). The sidecar is confined: private exclusive temp dir (Unix mode
+  `0700`), isolated `UserInstallation`, macros disabled, 60s timeout, and ZIP packages scrubbed
+  of external `file://` / OLE / linked-image relationships before conversion. Legacy `.doc` /
+  `.xls` / `.ppt` are not sent to LibreOffice (OLE cannot be scrubbed without an OS jail). When
+  a safe sidecar cannot be used, `.docx` falls back to a built-in OOXML reader that keeps
+  paragraphs, Heading 1/2, basic tables and PNG/JPEG images in reading order on US Letter pages
+  (Helvetica; characters outside WinAnsi become `[U+XXXX]`). Other formats without a safe
+  sidecar return a clear error.
 
 Every function returns a `pdfcraft_cos::Document`; the caller writes it.
 

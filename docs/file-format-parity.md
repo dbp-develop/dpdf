@@ -68,7 +68,7 @@ features total).
 | Plain text | yes | yes | good | `create.from-text` |
 | Clipboard (image or text) | yes | yes | good | `create.from-clipboard` |
 | Screenshot | yes | no | none | `create.from-screenshot` planned |
-| Word, Excel, PowerPoint (and Visio, Publisher on Windows) | yes | yes (LibreOffice sidecar when on PATH; built-in `.docx` paragraphs/tables/images fallback) | basic without LibreOffice; good with it | `create.from-office` partial |
+| Word, Excel, PowerPoint (and Visio, Publisher on Windows) | yes | yes (confined LibreOffice sidecar for scrubbed ZIP Office packages when on PATH; built-in `.docx` fallback; legacy OLE not converted) | basic without LibreOffice; good with it for Open XML/ODF | `create.from-office` partial |
 | HTML file, web page URL | yes | no | none | `create.from-html`, `create.from-web-page` planned |
 | RTF | yes | no | none | |
 | PostScript / EPS (Distiller) | yes | no | none | `create.distiller` planned (P3) |

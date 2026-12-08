@@ -1,22 +1,34 @@
 //! Create a PDF from an Office document.
 //!
 //! Layout-preserving conversion uses a LibreOffice/`soffice` sidecar when it is on `PATH`
-//! (AGPL runs only as an external process). When it is not, `.docx` falls back to a built-in
-//! OOXML reader that keeps paragraphs, basic tables and embedded images in reading order.
+//! (AGPL runs only as an external process). The sidecar is confined: private exclusive temp
+//! dir (mode `0700` on Unix), isolated `UserInstallation` profile, macros disabled via
+//! registry, process timeout, and ZIP-based packages scrubbed of external `file://` / OLE /
+//! linked-image relationships before conversion. Legacy binary `.doc`/`.xls`/`.ppt` are not
+//! sent to LibreOffice (OLE cannot be scrubbed safely without an OS jail). When a safe
+//! sidecar cannot be used, `.docx` falls back to a built-in OOXML reader that keeps
+//! paragraphs, basic tables and embedded images in reading order.
 
 use crate::zip_read::{Entry, read_zip};
 use crate::{CreateError, LETTER, add_image, add_page, embed, set_title};
 use pdfcraft_cos::{Dict, Document, Object};
 use pdfcraft_fonts::{literal, wrap};
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Extensions Create accepts as Office input (converted via LibreOffice when available;
 /// `.docx` also has a built-in fallback).
 pub const OFFICE_EXTENSIONS: &[&str] = &["docx", "doc", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp"];
+
+/// ZIP-based Office packages we can scrub before handing to LibreOffice.
+const SCRUBBABLE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp"];
+
+/// How long a LibreOffice child may run before it is killed.
+const LIBREOFFICE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether `name` looks like an Office document Create can try to convert.
 pub fn is_office_name(name: &str) -> bool {
@@ -29,47 +41,94 @@ pub fn from_office(name: &str, bytes: &[u8]) -> Result<Document, CreateError> {
     if bytes.is_empty() {
         return Err(CreateError::Invalid(format!("{name}: the file is empty")));
     }
-    // Prefer LibreOffice when present: it keeps layout for Word, Excel and PowerPoint.
-    if let Some(pdf) = libreoffice_pdf(name, bytes)? {
-        return Document::open(std::sync::Arc::new(pdf))
-            .map_err(|e| CreateError::Invalid(format!("{name}: LibreOffice wrote a PDF that could not be opened ({e})")));
-    }
     let lower = name.to_ascii_lowercase();
+    // Prefer a confined LibreOffice sidecar when it can be configured safely.
+    match libreoffice_pdf(name, bytes) {
+        Ok(Some(pdf)) => {
+            return Document::open(std::sync::Arc::new(pdf))
+                .map_err(|e| CreateError::Invalid(format!("{name}: LibreOffice wrote a PDF that could not be opened ({e})")));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // Sidecar misbehaved: prefer the built-in .docx path over failing hard.
+            if !lower.ends_with(".docx") {
+                return Err(e);
+            }
+        }
+    }
     if lower.ends_with(".docx") {
         return from_docx(name, bytes);
     }
-    Err(CreateError::Invalid(format!("{name}: install LibreOffice (soffice on PATH) to convert this Office file, or use a .docx")))
+    Err(CreateError::Invalid(format!(
+        "{name}: install LibreOffice (soffice on PATH) to convert scrubbed Open XML / OpenDocument files, or use a .docx"
+    )))
 }
 
-/// PDF bytes from LibreOffice, or `Ok(None)` when the sidecar is not installed.
+/// PDF bytes from LibreOffice, or `Ok(None)` when the sidecar is absent or cannot be run safely.
 fn libreoffice_pdf(name: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, CreateError> {
     let Some(cmd) = find_libreoffice() else {
         return Ok(None);
     };
     let ext = name.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
     let ext = if OFFICE_EXTENSIONS.contains(&ext.as_str()) { ext } else { "docx".into() };
-    let dir = unique_temp_dir("office")?;
-    let input = dir.join(format!("in.{ext}"));
-    std::fs::write(&input, bytes).map_err(|e| CreateError::Invalid(format!("{name}: could not stage the file ({e})")))?;
-    let status = std::process::Command::new(&cmd)
-        .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
-        .arg(&dir)
-        .arg(&input)
-        .status()
-        .map_err(|e| CreateError::Invalid(format!("{name}: could not start LibreOffice ({e})")))?;
-    if !status.success() {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(CreateError::Invalid(format!("{name}: LibreOffice could not convert this file")));
+    // Legacy OLE binaries can pull arbitrary filesystem paths; refuse the sidecar without an OS jail.
+    if !SCRUBBABLE_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(None);
     }
-    let pdf_path = dir.join("in.pdf");
-    let pdf = match std::fs::read(&pdf_path) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(CreateError::Invalid(format!("{name}: LibreOffice did not write a PDF ({e})")));
+    let staged = match scrub_office_package(bytes) {
+        Some(clean) => clean,
+        None => {
+            // Unreadable as a ZIP package — do not hand opaque bytes to LibreOffice.
+            return Ok(None);
         }
     };
-    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = match PrivateTempDir::new("office") {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+    let profile = dir.path().join("profile");
+    if prepare_libreoffice_profile(&profile).is_err() {
+        return Ok(None);
+    }
+    let Ok(profile_url) = user_installation_url(&profile) else {
+        return Ok(None);
+    };
+
+    let input = dir.path().join(format!("in.{ext}"));
+    if std::fs::write(&input, &staged).is_err() {
+        return Ok(None);
+    }
+
+    let user_install = format!("-env:UserInstallation={profile_url}");
+    let mut child = match std::process::Command::new(&cmd)
+        .arg(&user_install)
+        .args(["--headless", "--nologo", "--nolockcheck", "--norestore", "--nodefault", "--nofirststartwizard", "--convert-to", "pdf", "--outdir"])
+        .arg(dir.path())
+        .arg(&input)
+        .env("OOO_DISABLE_RECOVERY", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+
+    let status = match wait_with_timeout(&mut child, LIBREOFFICE_TIMEOUT) {
+        Ok(status) => status,
+        Err(WaitErr::Timeout) => {
+            return Err(CreateError::Invalid(format!("{name}: LibreOffice timed out converting this file")));
+        }
+        Err(WaitErr::Io(e)) => {
+            return Err(CreateError::Invalid(format!("{name}: could not wait for LibreOffice ({e})")));
+        }
+    };
+    if !status.success() {
+        return Err(CreateError::Invalid(format!("{name}: LibreOffice could not convert this file")));
+    }
+    let pdf_path = dir.path().join("in.pdf");
+    let pdf = std::fs::read(&pdf_path).map_err(|e| CreateError::Invalid(format!("{name}: LibreOffice did not write a PDF ({e})")))?;
     if !pdf.windows(5).any(|w| w == b"%PDF-") {
         return Err(CreateError::Invalid(format!("{name}: LibreOffice wrote something that is not a PDF")));
     }
@@ -104,13 +163,360 @@ fn which(program: &str) -> Result<PathBuf, ()> {
     Err(())
 }
 
-fn unique_temp_dir(tag: &str) -> Result<PathBuf, CreateError> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("pdfcraft-{tag}-{}-{n}-{}", std::process::id(), secs));
-    std::fs::create_dir_all(&dir).map_err(|e| CreateError::Invalid(format!("could not create a temporary directory ({e})")))?;
-    Ok(dir)
+/// Private staging directory: random name, exclusive create, mode `0700` on Unix.
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new(tag: &str) -> Result<Self, CreateError> {
+        let parent = std::env::temp_dir();
+        for _ in 0..64 {
+            let suffix = random_hex_16()?;
+            let path = parent.join(format!("pdfcraft-{tag}-{suffix}"));
+            match create_private_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(CreateError::Invalid(format!("could not create a private temporary directory ({e})")));
+                }
+            }
+        }
+        Err(CreateError::Invalid("could not create a private temporary directory".into()))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        // Exclusive create (fails if the path already exists); ACLs differ by platform.
+        std::fs::create_dir(path)
+    }
+}
+
+fn random_hex_16() -> Result<String, CreateError> {
+    let mut buf = [0u8; 16];
+    fill_random(&mut buf)?;
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn fill_random(buf: &mut [u8]) -> Result<(), CreateError> {
+    #[cfg(unix)]
+    {
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| CreateError::Invalid(format!("could not read randomness ({e})")))?;
+        f.read_exact(buf).map_err(|e| CreateError::Invalid(format!("could not read randomness ({e})")))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // Exclusive directory creation is the TOCTOU fix; mix process entropy for the name.
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let t = Instant::now();
+        let seed = (std::process::id() as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(n.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_add(t.elapsed().as_nanos() as u64);
+        let mut state = seed | 1;
+        for slot in buf.iter_mut() {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            *slot = (state >> 56) as u8;
+        }
+        Ok(())
+    }
+}
+
+fn prepare_libreoffice_profile(profile: &Path) -> Result<(), CreateError> {
+    let user = profile.join("user");
+    create_private_dir(profile).map_err(|e| CreateError::Invalid(format!("could not create LibreOffice profile ({e})")))?;
+    create_private_dir(&user).map_err(|e| CreateError::Invalid(format!("could not create LibreOffice profile ({e})")))?;
+    // MacroSecurityLevel 3 = Very High (macros from trusted locations only; none are trusted here).
+    // Also refuse to update linked fields/documents from the network or filesystem.
+    let xcu = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="WarningObjects" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>1</value></prop></item>
+</oor:items>
+"#;
+    std::fs::write(user.join("registrymodifications.xcu"), xcu)
+        .map_err(|e| CreateError::Invalid(format!("could not write LibreOffice profile ({e})")))?;
+    Ok(())
+}
+
+fn user_installation_url(profile: &Path) -> Result<String, CreateError> {
+    let abs = if profile.is_absolute() {
+        profile.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| CreateError::Invalid(format!("could not resolve LibreOffice profile ({e})")))?.join(profile)
+    };
+    // LibreOffice wants a file: URL; encode spaces and non-ASCII path segments.
+    let mut url = String::from("file://");
+    #[cfg(windows)]
+    {
+        let s = abs.to_string_lossy();
+        url.push('/');
+        for c in s.chars() {
+            match c {
+                '\\' => url.push('/'),
+                ' ' => url.push_str("%20"),
+                c if c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '-' | '_' | '.' | '~') => url.push(c),
+                c => {
+                    for b in c.to_string().into_bytes() {
+                        url.push_str(&format!("%{b:02X}"));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let s = abs.to_string_lossy();
+        for c in s.chars() {
+            match c {
+                ' ' => url.push_str("%20"),
+                c if c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~') => url.push(c),
+                c => {
+                    for b in c.to_string().into_bytes() {
+                        url.push_str(&format!("%{b:02X}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(url)
+}
+
+enum WaitErr {
+    Timeout,
+    Io(std::io::Error),
+}
+
+fn wait_with_timeout(child: &mut std::process::Child, limit: Duration) -> Result<std::process::ExitStatus, WaitErr> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WaitErr::Timeout);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(WaitErr::Io(e)),
+        }
+    }
+}
+
+/// Rewrite a ZIP Office package without external targets. `None` if it is not a usable ZIP.
+fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
+    let entries = read_zip(bytes);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut cleaned = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name_lower = entry.name.to_ascii_lowercase();
+        let data = if name_lower.ends_with(".rels") {
+            scrub_rels_xml(&String::from_utf8_lossy(&entry.data)).into_bytes()
+        } else if name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") {
+            scrub_xml_external_urls(&String::from_utf8_lossy(&entry.data)).into_bytes()
+        } else {
+            entry.data
+        };
+        cleaned.push(Entry { name: entry.name, data });
+    }
+    Some(write_zip_store(&cleaned))
+}
+
+fn scrub_rels_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Relationship ") {
+        out.push_str(rest.get(..start).unwrap_or_default());
+        let from = rest.get(start..).unwrap_or_default();
+        let (elem, next) = if let Some(end) = from.find("/>") {
+            let end = end.saturating_add(2);
+            (from.get(..end).unwrap_or_default(), from.get(end..).unwrap_or_default())
+        } else if let Some(end) = from.find("</Relationship>") {
+            let end = end.saturating_add("</Relationship>".len());
+            (from.get(..end).unwrap_or_default(), from.get(end..).unwrap_or_default())
+        } else {
+            // Malformed remainder: drop it rather than keep an external target.
+            break;
+        };
+        if !relationship_is_external(elem) {
+            out.push_str(elem);
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn relationship_is_external(elem: &str) -> bool {
+    if elem.contains("TargetMode=\"External\"") || elem.contains("TargetMode='External'") {
+        return true;
+    }
+    let Some(target) = attr(elem, "Target") else {
+        return false;
+    };
+    target_is_external(&target)
+}
+
+fn target_is_external(target: &str) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("file:")
+        || lower.starts_with("smb:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("\\\\")
+        || lower.starts_with("//")
+    {
+        return true;
+    }
+    // Windows drive path (C:\... or C:/...).
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return true;
+    }
+    // Absolute POSIX path outside the package (package targets are relative).
+    if lower.starts_with('/') {
+        return true;
+    }
+    false
+}
+
+fn scrub_xml_external_urls(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    // Blank attribute values that point at local/UNC filesystem targets. Leave `http(s):`
+    // alone here — OOXML `xmlns` declarations use those, and external http links are already
+    // dropped from `.rels` via `TargetMode="External"`.
+    while let Some(eq) = rest.find("=\"") {
+        let after_eq = rest.get(eq + 2..).unwrap_or_default();
+        let Some(end) = after_eq.find('"') else {
+            out.push_str(rest);
+            return out;
+        };
+        let value = after_eq.get(..end).unwrap_or_default();
+        out.push_str(rest.get(..eq + 2).unwrap_or_default());
+        if filesystem_url(value) {
+            // Drop the value so LibreOffice cannot follow it.
+        } else {
+            out.push_str(value);
+        }
+        out.push('"');
+        rest = after_eq.get(end + 1..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True for `file:` / `smb:` / `ftp:` / drive-letter / UNC targets (filesystem escape risk).
+fn filesystem_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.starts_with("file:") || lower.starts_with("smb:") || lower.starts_with("ftp:") || lower.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return true;
+    }
+    false
+}
+
+fn write_zip_store(entries: &[Entry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let mut count = 0u16;
+    for entry in entries {
+        if count == u16::MAX {
+            break;
+        }
+        let name = entry.name.as_bytes();
+        if name.len() > 1_024 {
+            continue;
+        }
+        let data = &entry.data;
+        let crc = crc32_ieee(data);
+        let offset = out.len() as u32;
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend(20u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend([0, 0, 0x21, 0]);
+        out.extend(crc.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name);
+        out.extend(data);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend(20u16.to_le_bytes());
+        central.extend(20u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend([0, 0, 0x21, 0]);
+        central.extend(crc.to_le_bytes());
+        central.extend((data.len() as u32).to_le_bytes());
+        central.extend((data.len() as u32).to_le_bytes());
+        central.extend((name.len() as u16).to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(0u32.to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(name);
+        count = count.saturating_add(1);
+    }
+    let start = out.len() as u32;
+    let size = central.len() as u32;
+    out.append(&mut central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(count.to_le_bytes());
+    out.extend(count.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for b in data {
+        c ^= u32::from(*b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    c ^ 0xFFFF_FFFF
 }
 
 // ── built-in .docx → PDF ─────────────────────────────────────────────────────
@@ -624,5 +1030,99 @@ mod tests {
         assert!(is_office_name("deck.pptx"));
         assert!(!is_office_name("a.pdf"));
         assert!(!is_office_name("notes.txt"));
+    }
+
+    #[test]
+    fn private_temp_dir_is_exclusive_and_owner_only() {
+        let a = PrivateTempDir::new("office-test").expect("temp a");
+        let b = PrivateTempDir::new("office-test").expect("temp b");
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().is_dir());
+        // Exclusive create: a second create_dir on the same path must fail.
+        assert!(create_private_dir(a.path()).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(a.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected owner-only mode, got {mode:#o}");
+        }
+    }
+
+    #[test]
+    fn scrub_drops_external_relationships_and_file_urls() {
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="file:///etc/passwd" TargetMode="External"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="C:\secret\payload.bin" TargetMode="External"/>
+<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/x" TargetMode="External"/>
+</Relationships>"#;
+        let scrubbed = scrub_rels_xml(rels);
+        assert!(scrubbed.contains("media/image1.png"), "{scrubbed}");
+        assert!(!scrubbed.contains("file:///etc/passwd"), "{scrubbed}");
+        assert!(!scrubbed.contains("secret"), "{scrubbed}");
+        assert!(!scrubbed.contains("example.com"), "{scrubbed}");
+        assert!(!scrubbed.contains("rId2"), "{scrubbed}");
+        assert!(!scrubbed.contains("TargetMode=\"External\""), "{scrubbed}");
+
+        let xml = r#"<draw href="file:///tmp/evil.png" xlink:href="file:///home/me/secret.docx" keep="ok.png"/>"#;
+        let scrubbed_xml = scrub_xml_external_urls(xml);
+        assert!(!scrubbed_xml.contains("/tmp/evil"), "{scrubbed_xml}");
+        assert!(!scrubbed_xml.contains("/home/me"), "{scrubbed_xml}");
+        assert!(scrubbed_xml.contains("keep=\"ok.png\""), "{scrubbed_xml}");
+    }
+
+    #[test]
+    fn scrub_office_package_round_trips_and_strips_external_targets() {
+        let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Safe</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        let rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a.png"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="file:///etc/hosts" TargetMode="External"/>
+</Relationships>"#;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", document.as_bytes());
+        store_entry(&mut out, &mut central, "word/_rels/document.xml.rels", rels.as_bytes());
+        let start = out.len() as u32;
+        let size = central.len() as u32;
+        out.append(&mut central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(2u16.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+
+        let cleaned = scrub_office_package(&out).expect("scrubbed package");
+        let entries = read_zip(&cleaned);
+        let rel_entry = entries.iter().find(|e| e.name.ends_with("document.xml.rels")).unwrap();
+        let rel_text = String::from_utf8_lossy(&rel_entry.data);
+        assert!(rel_text.contains("media/a.png"), "{rel_text}");
+        assert!(!rel_text.contains("file:///etc/hosts"), "{rel_text}");
+        assert!(!rel_text.contains("TargetMode"), "{rel_text}");
+    }
+
+    #[test]
+    fn legacy_ole_extensions_are_not_scrubbable_for_sidecar() {
+        assert!(SCRUBBABLE_EXTENSIONS.contains(&"docx"));
+        assert!(SCRUBBABLE_EXTENSIONS.contains(&"xlsx"));
+        assert!(!SCRUBBABLE_EXTENSIONS.contains(&"doc"));
+        assert!(!SCRUBBABLE_EXTENSIONS.contains(&"xls"));
+        assert!(!SCRUBBABLE_EXTENSIONS.contains(&"ppt"));
+    }
+
+    #[test]
+    fn target_is_external_detects_schemes_and_absolute_paths() {
+        assert!(target_is_external("file:///etc/passwd"));
+        assert!(target_is_external("https://evil.example/x"));
+        assert!(target_is_external(r"C:\Windows\system32\cmd.exe"));
+        assert!(target_is_external("/etc/passwd"));
+        assert!(target_is_external(r"\\server\share\file"));
+        assert!(!target_is_external("media/image1.png"));
+        assert!(!target_is_external("../embeddings/oleObject1.bin"));
     }
 }
