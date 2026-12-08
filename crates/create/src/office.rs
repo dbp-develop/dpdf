@@ -392,6 +392,10 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let is_markup = part_is_markup(&name_lower, &entry.data, &markup_targets);
         if !is_markup {
+            // Nested Office ZIP parts (altChunk .docx, etc.) are opaque to the scrubber — refuse.
+            if part_looks_like_nested_office_package(&name_lower, &entry.data) {
+                return None;
+            }
             cleaned.push(Entry { name: entry.name, data: entry.data });
             continue;
         }
@@ -402,6 +406,10 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let is_rels = name_lower.ends_with(".rels") || name_lower.ends_with("/.rels");
         if is_rels && rels_has_unsafe_ole_or_control_type(&text) {
+            return None;
+        }
+        let is_content_types = name_lower.ends_with("[content_types].xml");
+        if is_content_types && content_types_declare_nested_office_package(&text) {
             return None;
         }
         if !is_rels && xml_has_unsafe_external_content(&text) {
@@ -690,6 +698,8 @@ fn relationship_type_is_binary_or_non_markup(type_leaf: &str) -> bool {
             | "thumbnail"
             | "chartusershapes"
             | "media"
+            | "afchunk"
+            | "altchunk"
     ) || type_leaf.contains("activex")
 }
 
@@ -724,7 +734,7 @@ fn name_has_binary_media_extension(name_lower: &str) -> bool {
     )
 }
 
-/// OLE/ActiveX/VBA/HTML/MHT/SVG anywhere in the package — not only under `/embeddings/`.
+/// OLE/ActiveX/VBA/HTML/MHT/SVG/nested Office packages — not only under `/embeddings/`.
 fn part_is_unsafe_for_sidecar(name: &str) -> bool {
     // Normalize `\` so Windows-style ZIP names cannot bypass segment checks.
     let name_lower = name.to_ascii_lowercase().replace('\\', "/");
@@ -733,7 +743,7 @@ fn part_is_unsafe_for_sidecar(name: &str) -> bool {
         return true;
     }
     let base = name.rsplit('/').next().unwrap_or(name);
-    if base.contains("oleobject") || base.contains("vbaproject") || base.contains("activex") {
+    if base.contains("oleobject") || base.contains("vbaproject") || base.contains("activex") || base.contains("afchunk") {
         return true;
     }
     name_lower.ends_with(".html")
@@ -741,9 +751,102 @@ fn part_is_unsafe_for_sidecar(name: &str) -> bool {
         || name_lower.ends_with(".mht")
         || name_lower.ends_with(".mhtml")
         || name_lower.ends_with(".svg")
+        || name_has_nested_office_package_extension(&name_lower)
 }
 
-/// Relationship Type URIs that mean nested OLE / ActiveX / VBA / embedded package.
+fn name_has_nested_office_package_extension(name_lower: &str) -> bool {
+    matches!(
+        name_lower.rsplit('.').next().unwrap_or(""),
+        "docx" | "dotx" | "docm" | "dotm" | "xlsx" | "xlsm" | "xltx" | "xltm" | "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm"
+    )
+}
+
+/// Non-markup ZIP member that is itself an Office package (altChunk payload, etc.).
+fn part_looks_like_nested_office_package(name_lower: &str, data: &[u8]) -> bool {
+    if name_has_nested_office_package_extension(name_lower) {
+        return true;
+    }
+    let base = name_lower.rsplit('/').next().unwrap_or(name_lower);
+    if base.contains("afchunk") || base.contains("altchunk") {
+        return true;
+    }
+    looks_like_ooxml_zip_bytes(data)
+}
+
+fn looks_like_ooxml_zip_bytes(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    let sig_ok = data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") || data.starts_with(b"PK\x07\x08");
+    if !sig_ok {
+        return false;
+    }
+    // Local file headers embed entry names; sample enough to see OPC roots.
+    let sample = data.get(..data.len().min(16_384)).unwrap_or(data);
+    let lower = String::from_utf8_lossy(sample).to_ascii_lowercase();
+    lower.contains("[content_types].xml")
+        || lower.contains("word/")
+        || lower.contains("xl/")
+        || lower.contains("ppt/")
+        || lower.contains("_rels/.rels")
+}
+
+/// `[Content_Types].xml` advertising nested Office packages (Default Extension or Override).
+fn content_types_declare_nested_office_package(text: &str) -> bool {
+    for_each_start_tag(text, |tag| {
+        let lower = tag.to_ascii_lowercase();
+        if lower.contains("<default")
+            && let Some(ext) = attr(tag, "Extension").or_else(|| attr(tag, "extension"))
+        {
+            let ext = decode_xml_char_refs(&ext).trim().to_ascii_lowercase();
+            if name_has_nested_office_package_extension(&format!("x.{ext}")) {
+                return true;
+            }
+        }
+        if lower.contains("<override") {
+            if let Some(ct) = attr(tag, "ContentType").or_else(|| attr(tag, "contenttype")) {
+                let ct = decode_xml_char_refs(&ct).to_ascii_lowercase();
+                if content_type_is_nested_office_package(&ct) {
+                    return true;
+                }
+            }
+            if let Some(part) = attr(tag, "PartName").or_else(|| attr(tag, "partname")) {
+                let part = decode_xml_char_refs(&part).to_ascii_lowercase().replace('\\', "/");
+                if name_has_nested_office_package_extension(&part) || part.contains("afchunk") || part.contains("altchunk") {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn content_type_is_nested_office_package(ct: &str) -> bool {
+    // Package-level types (not the host `*.main+xml` part) and explicit altChunk MIME.
+    if ct.contains("afchunk") || ct.contains("altchunk") {
+        return true;
+    }
+    let package_types = [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.ms-word.document.macroenabled.12",
+        "application/vnd.ms-word.template.macroenabled.12",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.ms-excel.sheet.macroenabled.12",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12",
+    ];
+    for pkg in package_types {
+        if ct == pkg {
+            return true;
+        }
+    }
+    false
+}
+
+/// Relationship Type URIs that mean nested OLE / ActiveX / VBA / altChunk / embedded package.
 fn rels_has_unsafe_ole_or_control_type(text: &str) -> bool {
     for_each_start_tag(text, |tag| {
         let lower = tag.to_ascii_lowercase();
@@ -758,11 +861,14 @@ fn rels_has_unsafe_ole_or_control_type(text: &str) -> bool {
     })
 }
 
-fn relationship_type_is_unsafe_ole_or_control(ty_lower: &str) -> bool {
-    // Match the OPC leaf name so Relationship xmlns URIs are irrelevant.
-    let leaf = ty_lower.rsplit('/').next().unwrap_or(ty_lower);
-    matches!(leaf, "oleobject" | "oleobjectlink" | "package" | "control" | "vbaproject" | "vbadata" | "activexcontrol")
+fn relationship_type_is_unsafe_ole_or_control(ty: &str) -> bool {
+    // Match the OPC leaf name so Relationship xmlns URIs / mixed-case aFChunk are irrelevant.
+    let ty_lower = ty.to_ascii_lowercase();
+    let leaf = ty_lower.rsplit('/').next().unwrap_or(ty_lower.as_str());
+    matches!(leaf, "oleobject" | "oleobjectlink" | "package" | "control" | "vbaproject" | "vbadata" | "activexcontrol" | "afchunk" | "altchunk")
         || ty_lower.contains("activex")
+        || ty_lower.contains("afchunk")
+        || ty_lower.contains("altchunk")
 }
 
 /// Field/DDE/WEBSERVICE content in element text, CDATA, and field-instruction attributes.
@@ -2563,6 +2669,75 @@ mod tests {
         store_entry(&mut out3, &mut central3, "word/media/image1.png", &[0x89, b'P', b'N', b'G']);
         let zip3 = finish_zip(&mut out3, &mut central3, 2);
         assert!(scrub_office_package(&zip3).is_some());
+    }
+
+    #[test]
+    fn nested_altchunk_office_package_is_refused() {
+        // Inner OOXML ZIP carrying LINK — outer markup is clean, but altChunk must fail closed.
+        let inner_doc =
+            br#"<?xml version="1.0"?><w:document><w:instrText> LINK Excel.Sheet.8 "C:\secret.xlsx" "Sheet1!R1C1" </w:instrText></w:document>"#;
+        let mut inner_out = Vec::new();
+        let mut inner_central = Vec::new();
+        store_entry(
+            &mut inner_out,
+            &mut inner_central,
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+        );
+        store_entry(&mut inner_out, &mut inner_central, "word/document.xml", inner_doc);
+        let inner_docx = finish_zip(&mut inner_out, &mut inner_central, 2);
+        assert!(looks_like_ooxml_zip_bytes(&inner_docx));
+        assert!(part_looks_like_nested_office_package("word/afchunk1.docx", &inner_docx));
+        assert!(relationship_type_is_unsafe_ole_or_control("http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk"));
+
+        let outer_types = br#"<?xml version="1.0"?><Types>
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Default Extension="docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/afchunk1.docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+</Types>"#;
+        assert!(content_types_declare_nested_office_package(&String::from_utf8_lossy(outer_types)));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "[Content_Types].xml", outer_types);
+        store_entry(
+            &mut out,
+            &mut central,
+            "word/document.xml",
+            br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:altChunk r:id="rIdAf"/></w:body></w:document>"#,
+        );
+        store_entry(
+            &mut out,
+            &mut central,
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rIdAf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk1.docx"/>
+</Relationships>"#,
+        );
+        store_entry(&mut out, &mut central, "word/afchunk1.docx", &inner_docx);
+        let zip = finish_zip(&mut out, &mut central, 4);
+        assert!(scrub_office_package(&zip).is_none(), "altChunk nested docx must refuse soffice");
+
+        // Extensionless afChunk part that still sniffs as OOXML ZIP.
+        let mut out2 = Vec::new();
+        let mut central2 = Vec::new();
+        store_entry(&mut out2, &mut central2, "word/document.xml", br#"<?xml version="1.0"?><w:document/>"#);
+        store_entry(
+            &mut out2,
+            &mut central2,
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships>
+<Relationship Id="rIdAf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk1"/>
+</Relationships>"#,
+        );
+        store_entry(&mut out2, &mut central2, "word/afchunk1", &inner_docx);
+        let zip2 = finish_zip(&mut out2, &mut central2, 3);
+        assert!(scrub_office_package(&zip2).is_none());
     }
 
     #[test]
