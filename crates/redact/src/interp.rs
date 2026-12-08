@@ -21,6 +21,7 @@
 //! content that still overlap a region are counted.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use pdfcraft_content::{Matrix, Op, Pieces, contains, num, overlaps, serialize_ops, string};
@@ -101,6 +102,8 @@ pub(crate) struct Output {
     /// New XObjects the rewritten content refers to: (resource name, object).
     pub xobjects: Vec<(Vec<u8>, ObjRef)>,
     /// Pattern resource names rewritten to a cleaned copy: (name, new object).
+    /// Includes both local and inherited rewrites; callers that install onto a specific map should
+    /// filter with [`Self::local_replaced_patterns`] / [`Self::inherited_pattern_rewrites`].
     pub patterns: Vec<(Vec<u8>, ObjRef)>,
     /// Resource names whose `Do` this scope dropped or pointed at a cleaned copy, so the caller
     /// can unlink the original from the resource dictionary (a full save keeps whatever is still
@@ -108,11 +111,13 @@ pub(crate) struct Output {
     pub replaced: Vec<Vec<u8>>,
     /// Pattern names cleared or replaced (for pruning unused entries). Names with no matching
     /// entry in [`Self::patterns`] were doomed (Type 2 / unreadable / depth-capped) and must be
-    /// removed even when `scn`/`SCN` still names them.
+    /// removed even when `scn`/`SCN` still names them. Union of local and inherited.
     pub replaced_patterns: Vec<Vec<u8>>,
-    /// Subset of [`Self::replaced_patterns`] / [`Self::patterns`] that rewrote the *caller's*
-    /// Pattern colour (inherited into a form that may define the same name locally). Always
-    /// bubbled to the caller even when the form has a local entry of that name.
+    /// Pattern names rewritten/doomed against *this* scope's `/Pattern` map (not the caller's).
+    /// Dedupe and form `cleaned_res` install use this, separate from inherited same-name paint.
+    pub local_replaced_patterns: Vec<Vec<u8>>,
+    /// Pattern names rewritten/doomed against the *caller's* `/Pattern` map (ISO inherited colour).
+    /// Always bubbled to that caller; never installed onto a form-local map of the same name.
     pub inherited_pattern_rewrites: Vec<Vec<u8>>,
     /// Shading resource names this scope dropped (`sh` under a mark). Pruned from `/Shading`,
     /// never from `/XObject` (a shared name must not delete an unrelated image or form).
@@ -360,6 +365,7 @@ enum PatternNameScope {
 
 /// Memo key for scanning a form under a particular Pattern colour / scope state. Sibling `Do`s of
 /// the same form with different colour state must re-scan; identical state must not (DAG fan-out).
+/// `resources_fp` distinguishes resource-less forms under different Foreign parent resource maps.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PatternVisitKey {
     obj: ObjRef,
@@ -371,10 +377,11 @@ struct PatternVisitKey {
     stroke_holder: bool,
     render_mode: i64,
     name_scope: PatternNameScope,
+    resources_fp: u64,
 }
 
 impl PatternVisitKey {
-    fn new(obj: ObjRef, gs: &PatternScan, name_scope: PatternNameScope) -> Self {
+    fn new(obj: ObjRef, gs: &PatternScan, name_scope: PatternNameScope, resources_fp: u64) -> Self {
         Self {
             obj,
             fill_pattern: gs.fill_pattern,
@@ -385,8 +392,41 @@ impl PatternVisitKey {
             stroke_holder: gs.stroke_holder,
             render_mode: gs.render_mode,
             name_scope,
+            resources_fp,
         }
     }
+}
+
+/// Fingerprint of resource bindings a form body resolves against (XObject/ColorSpace/Pattern refs).
+fn resources_fingerprint(doc: &Document, resources: &Dict) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for key in [b"XObject".as_slice(), b"ColorSpace", b"Pattern", b"Shading"] {
+        let d = res_dict(doc, resources, key);
+        let mut names: Vec<_> = d.iter().map(|(n, _)| n.to_vec()).collect();
+        names.sort();
+        for n in names {
+            n.hash(&mut hasher);
+            match d.get(&n) {
+                Some(Object::Ref(r)) => {
+                    r.num.hash(&mut hasher);
+                    r.generation.hash(&mut hasher);
+                }
+                Some(Object::Name(nm)) => nm.hash(&mut hasher),
+                Some(Object::Array(a)) => {
+                    for o in a {
+                        if let Object::Ref(r) = o {
+                            r.num.hash(&mut hasher);
+                            r.generation.hash(&mut hasher);
+                        } else if let Object::Name(nm) = o {
+                            nm.hash(&mut hasher);
+                        }
+                    }
+                }
+                _ => 0u8.hash(&mut hasher),
+            }
+        }
+    }
+    hasher.finish()
 }
 
 /// Cycle path plus memo of completed `(ObjRef, pattern-state)` visits for `content_uses_pattern`.
@@ -522,8 +562,9 @@ fn content_uses_pattern_state(
                 let form_has_own = s.dict.contains(b"Resources");
                 let form_res = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_else(|| resources.clone());
                 let child_scope = if form_has_own { PatternNameScope::Foreign } else { name_scope };
-                // Memo by the scope the form body will use, plus Pattern colour state at entry.
-                let key = PatternVisitKey::new(r, &gs, child_scope);
+                // Memo by body scope, Pattern colour state, and the resource map the body resolves
+                // against (resource-less forms under different Foreign parents must not share a slot).
+                let key = PatternVisitKey::new(r, &gs, child_scope, resources_fingerprint(doc, &form_res));
                 if let Some(&cached) = scan.memo.get(&key) {
                     scan.path.remove(&r);
                     if cached {
@@ -1036,15 +1077,17 @@ fn process_with_paint(
     let original = parsed.ops.clone();
     if !scope.hidden_layers.is_empty() {
         let props = res_dict(doc, resources, b"Properties");
-        let (kept, removed, stripped_shadings) = strip_hidden_layers(doc, scope, parsed.ops, &props);
-        parsed.ops = kept;
-        if removed > 0 {
-            scope.layer_blocks += removed;
+        let stripped = strip_hidden_layers(doc, scope, parsed.ops, &props, &color_spaces);
+        parsed.ops = stripped.ops;
+        if stripped.blocks > 0 {
+            scope.layer_blocks += stripped.blocks;
             forced_change = true;
         }
-        // Ops under a hidden layer never reach the `sh` handler, so doom those shading resources
-        // here when surviving content no longer paints them — including via resource-less forms
-        // that inherit this scope's /Shading map.
+        let stripped_shadings = stripped.shadings;
+        let stripped_patterns = stripped.patterns;
+        // Ops under a hidden layer never reach the `sh` / pattern-paint handlers, so doom those
+        // resources here when surviving content no longer paints them — including via resource-less
+        // forms that inherit this scope's maps.
         let kept_bytes = serialize_ops(&parsed.ops);
         for name in stripped_shadings {
             // Fail closed: an unreadable nested form may still paint the shading.
@@ -1061,6 +1104,26 @@ fn process_with_paint(
             shadings.remove(&name);
             if !out.replaced_shadings.iter().any(|n| n == &name) {
                 out.replaced_shadings.push(name);
+            }
+            forced_change = true;
+        }
+        for name in stripped_patterns {
+            let still_used = content_uses_pattern(doc, std::slice::from_ref(&kept_bytes), resources, &name, 0).unwrap_or(true);
+            if still_used {
+                continue;
+            }
+            let Some(entry) = patterns.get(&name).cloned() else { continue };
+            if scope.mode == Mode::Verify {
+                out.residue += 1;
+                continue;
+            }
+            doom_paint_value(doc, &entry, &mut out.doomed);
+            patterns.remove(&name);
+            if !out.replaced_patterns.iter().any(|n| n == &name) {
+                out.replaced_patterns.push(name.clone());
+            }
+            if !out.local_replaced_patterns.iter().any(|n| n == &name) {
+                out.local_replaced_patterns.push(name);
             }
             forced_change = true;
         }
@@ -1360,7 +1423,7 @@ fn process_with_paint(
                     gs.fill_from_caller = false;
                 }
                 b"Do" => {
-                    if let Some(new) = xobject(doc, scope, &op, &gs, resources, &mut xobjects, &patterns, &mut out) {
+                    if let Some(new) = xobject(doc, scope, &op, &gs, resources, &mut xobjects, &patterns, &caller_patterns, &mut out) {
                         changed = true;
                         if let Some(n) = new {
                             ops.push(n);
@@ -1512,8 +1575,8 @@ fn show(scope: &Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (Vec<O
 }
 
 /// `Do`: `None` = leave the operator alone; `Some(None)` = drop it; `Some(Some(op))` = replace it.
-/// `patterns` is the caller's working `/Pattern` map (including names inherited from outer scopes)
-/// so a nested form can resolve page-selected Pattern colour when its own Resources omit `/Pattern`.
+/// `patterns` is this scope's working `/Pattern` map; `caller_patterns` is the ISO-inherited map
+/// for colour still marked `*_from_caller` (must not be shadowed by a form-local same name).
 #[allow(clippy::too_many_arguments)]
 fn xobject(
     doc: &mut Document,
@@ -1523,6 +1586,7 @@ fn xobject(
     resources: &Dict,
     xobjects: &mut Dict,
     patterns: &Dict,
+    caller_patterns: &Dict,
     out: &mut Output,
 ) -> Option<Option<Op>> {
     let name = op.name(0)?.to_vec();
@@ -1626,41 +1690,80 @@ fn xobject(
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
             // Forms inherit the caller's Pattern colour (ISO 32000 §8.10); tiling patterns do not.
-            // Pass the caller's Pattern map too: a form with its own Resources still resolves those names.
-            let inner = process_with_paint(doc, scope, std::slice::from_ref(&data), &res, fctm, InheritedPaint::from_gs(gs, patterns));
+            // When colour is still `*_from_caller`, the grandchild must resolve names against the
+            // original caller map — not this form's local `/Pattern` (same-name shadow).
+            let inherit_map = if gs.fill_from_caller || gs.stroke_from_caller { caller_patterns } else { patterns };
+            // Page/form `scn` clears `*_from_caller` even though a nested form still inherits that
+            // paint (process_with_paint re-sets the bit from the name). Detect ISO inheritance by
+            // selected Pattern colour, not only the bit — so we don't install caller rewrites onto
+            // a form-local `/Pattern` map of the same name.
+            let inherits_caller_paint =
+                (gs.fill_pattern && gs.fill_pattern_name.is_some()) || (gs.stroke_pattern && gs.stroke_pattern_name.is_some());
+            let inner = process_with_paint(doc, scope, std::slice::from_ref(&data), &res, fctm, InheritedPaint::from_gs(gs, inherit_map));
             scope.depth -= 1;
             scope.fonts = saved_fonts;
             out.residue += inner.residue;
             out.vertical |= inner.vertical;
             out.doomed.extend_from_slice(&inner.doomed);
             // Bubble Pattern/Shading rewrites into the caller only when they refer to the caller's
-            // maps. A form with its own /Resources may reuse names like /P1 for unrelated entries —
-            // except inherited Pattern colour rewrites, which always target the caller's paint.
+            // maps. A form with its own /Resources may reuse names like /P1 for unrelated entries.
+            // Child "inherited" rewrites target `inherit_map`: bubble them as inherited only when
+            // that map is our caller_patterns; otherwise they own *this* form's local Pattern map.
             let inherited: HashSet<&[u8]> = inner.inherited_pattern_rewrites.iter().map(Vec::as_slice).collect();
+            let local_done: HashSet<&[u8]> = inner.local_replaced_patterns.iter().map(Vec::as_slice).collect();
             match &form_local_patterns {
                 None => {
+                    // Resource-less form: its Pattern map is ours — bubble everything.
                     out.patterns.extend(inner.patterns.iter().cloned());
                     out.replaced_patterns.extend(inner.replaced_patterns.iter().cloned());
+                    out.local_replaced_patterns.extend(inner.local_replaced_patterns.iter().cloned());
                     out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
+                    if inherits_caller_paint {
+                        out.inherited_pattern_rewrites.extend(inner.inherited_pattern_rewrites.iter().cloned());
+                    } else {
+                        out.local_replaced_patterns.extend(inner.inherited_pattern_rewrites.iter().cloned());
+                    }
                 }
                 Some(local) => {
-                    out.patterns.extend(
-                        inner
-                            .patterns
-                            .iter()
-                            .filter(|(n, _)| inherited.contains(n.as_slice()) || (!local.contains(n) && patterns.contains(n)))
-                            .cloned(),
-                    );
-                    out.replaced_patterns.extend(
-                        inner
-                            .replaced_patterns
-                            .iter()
-                            .filter(|n| inherited.contains(n.as_slice()) || (!local.contains(*n) && patterns.contains(n)))
-                            .cloned(),
-                    );
+                    // Form-local Pattern rewrites install on cleaned_res below — never bubble them
+                    // onto the caller's map (same name would clobber the caller's unrelated entry).
+                    out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
+                    if inherits_caller_paint {
+                        out.patterns.extend(
+                            inner
+                                .patterns
+                                .iter()
+                                .filter(|(n, _)| inherited.contains(n.as_slice()) || (!local.contains(n) && patterns.contains(n)))
+                                .cloned(),
+                        );
+                        out.replaced_patterns.extend(
+                            inner
+                                .replaced_patterns
+                                .iter()
+                                .filter(|n| inherited.contains(n.as_slice()) || (!local.contains(*n) && patterns.contains(n)))
+                                .cloned(),
+                        );
+                        out.inherited_pattern_rewrites.extend(inner.inherited_pattern_rewrites.iter().cloned());
+                    } else {
+                        // Child inherited from this form's local map — stay on the form (install below).
+                        // Only bubble names that are not form-local.
+                        out.patterns.extend(
+                            inner
+                                .patterns
+                                .iter()
+                                .filter(|(n, _)| !local.contains(n) && !local_done.contains(n.as_slice()) && patterns.contains(n))
+                                .cloned(),
+                        );
+                        out.replaced_patterns.extend(
+                            inner
+                                .replaced_patterns
+                                .iter()
+                                .filter(|n| !local.contains(*n) && !local_done.contains(n.as_slice()) && patterns.contains(n))
+                                .cloned(),
+                        );
+                    }
                 }
             }
-            out.inherited_pattern_rewrites.extend(inner.inherited_pattern_rewrites.iter().cloned());
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
@@ -1668,11 +1771,31 @@ fn xobject(
                 return None;
             }
             let new_data = inner.streams.into_iter().next().flatten();
+            // Only local pattern changes belong on this form's cleaned Resources.
+            let form_pattern_replacements: Vec<(Vec<u8>, ObjRef)> =
+                inner.patterns.iter().filter(|(n, _)| inner.local_replaced_patterns.iter().any(|l| l == n)).cloned().collect();
+            let form_replaced_patterns = inner.local_replaced_patterns.clone();
+            // When the child inherited from our local map, those rewrites also install here.
+            let (form_pattern_replacements, form_replaced_patterns) = if !inherits_caller_paint {
+                let mut pats = form_pattern_replacements;
+                let extra: Vec<_> =
+                    inner.patterns.iter().filter(|(n, _)| inherited.contains(n.as_slice()) && !pats.iter().any(|(pn, _)| pn == n)).cloned().collect();
+                pats.extend(extra);
+                let mut replaced = form_replaced_patterns;
+                for n in &inner.inherited_pattern_rewrites {
+                    if !replaced.iter().any(|r| r == n) {
+                        replaced.push(n.clone());
+                    }
+                }
+                (pats, replaced)
+            } else {
+                (form_pattern_replacements, form_replaced_patterns)
+            };
             if new_data.is_none()
                 && inner.xobjects.is_empty()
                 && inner.replaced.is_empty()
-                && inner.patterns.is_empty()
-                && inner.replaced_patterns.is_empty()
+                && form_pattern_replacements.is_empty()
+                && form_replaced_patterns.is_empty()
                 && inner.replaced_shadings.is_empty()
             {
                 return None;
@@ -1692,11 +1815,14 @@ fn xobject(
                 }
                 cleaned_res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
-            if !inner.patterns.is_empty() || !inner.replaced_patterns.is_empty() {
+            if !form_pattern_replacements.is_empty() || !form_replaced_patterns.is_empty() {
                 let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
                 // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
+                // Never install inherited (caller-map) rewrites onto the form-local Pattern dict.
                 let pattern_content: &[Vec<u8>] = new_data.as_slice();
-                if let Err(error) = install_patterns(doc, &mut pat, &inner.patterns, &inner.replaced_patterns, &cleaned_res, pattern_content) {
+                if let Err(error) =
+                    install_patterns(doc, &mut pat, &form_pattern_replacements, &form_replaced_patterns, &cleaned_res, pattern_content)
+                {
                     out.error = Some(error);
                     return None;
                 }
@@ -1874,7 +2000,12 @@ fn rewrite_pattern(
     from_caller: bool,
     out: &mut Output,
 ) {
-    if out.replaced_patterns.iter().any(|n| n == name) || out.patterns.iter().any(|(n, _)| n == name) {
+    // Local and inherited paint of the same name are distinct resources — dedupe per ownership.
+    if from_caller {
+        if out.inherited_pattern_rewrites.iter().any(|n| n == name) {
+            return;
+        }
+    } else if out.local_replaced_patterns.iter().any(|n| n == name) {
         return;
     }
     let Some(entry) = (if from_caller { caller_patterns.get(name) } else { patterns.get(name) }).cloned() else {
@@ -2005,15 +2136,14 @@ fn rewrite_pattern(
         out.tag_changes.push((r, nr, changed, empty));
         out.doomed.push(r);
     }
+    out.patterns.push((name.to_vec(), nr));
+    out.replaced_patterns.push(name.to_vec());
     if from_caller {
         // Install on the caller's map via bubbled Output; do not overwrite a form-local same name.
-        out.patterns.push((name.to_vec(), nr));
-        out.replaced_patterns.push(name.to_vec());
         out.inherited_pattern_rewrites.push(name.to_vec());
     } else {
         patterns.set(name.to_vec(), Object::Ref(nr));
-        out.patterns.push((name.to_vec(), nr));
-        out.replaced_patterns.push(name.to_vec());
+        out.local_replaced_patterns.push(name.to_vec());
     }
     scope.report.forms_rewritten = scope.report.forms_rewritten.saturating_add(1);
 }
@@ -2044,17 +2174,46 @@ fn doom_pattern_entry(
         out.inherited_pattern_rewrites.push(name.to_vec());
     } else {
         patterns.remove(name);
+        out.local_replaced_patterns.push(name.to_vec());
     }
 }
 
+/// Pattern colour snapshot for `q`/`Q` while stripping hidden layers.
+#[derive(Clone, Default)]
+struct HiddenLayerPatternGs {
+    fill_pattern: bool,
+    stroke_pattern: bool,
+    fill_name: Option<Vec<u8>>,
+    stroke_name: Option<Vec<u8>>,
+    render_mode: i64,
+}
+
+/// Result of [`strip_hidden_layers`]: kept ops, blocks removed, stripped shading names, stripped Pattern names.
+struct StrippedHidden {
+    ops: Vec<Op>,
+    blocks: usize,
+    shadings: Vec<Vec<u8>>,
+    patterns: Vec<Vec<u8>>,
+}
+
 /// Remove marked-content blocks of hidden layers (`/OC /name BDC … EMC`, nested blocks
-/// included). Returns the remaining operators and how many blocks went.
-fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &Dict) -> (Vec<Op>, usize, Vec<Vec<u8>>) {
+/// included). Returns remaining operators, how many blocks went, shading names painted only
+/// inside removed blocks, and Pattern resource names painted (path/text) only inside them.
+fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &Dict, color_spaces: &Dict) -> StrippedHidden {
     let mut out = Vec::with_capacity(ops.len());
     // For each open marked-content block: does it hide its contents?
     let mut stack: Vec<bool> = Vec::new();
     let mut removed = 0;
     let mut stripped_shadings = Vec::new();
+    let mut stripped_patterns = Vec::new();
+    // Pattern colour state — only needed to attribute paints inside hidden blocks.
+    let mut gs = HiddenLayerPatternGs::default();
+    let mut gs_stack: Vec<HiddenLayerPatternGs> = Vec::new();
+    let mut push_pattern = |name: &[u8]| {
+        if !stripped_patterns.iter().any(|n| n == name) {
+            stripped_patterns.push(name.to_vec());
+        }
+    };
     for op in ops {
         let hidden_now = stack.last().copied().unwrap_or(false);
         match op.op.as_slice() {
@@ -2081,6 +2240,49 @@ fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &
                 }
             }
             _ => {
+                // Track Pattern colour even inside hidden blocks so stripped paints are attributed.
+                match op.op.as_slice() {
+                    b"q" => gs_stack.push(gs.clone()),
+                    b"Q" => {
+                        if let Some(prev) = gs_stack.pop() {
+                            gs = prev;
+                        }
+                    }
+                    b"CS" | b"cs" => {
+                        let pattern = is_pattern_color_space(doc, &op, color_spaces);
+                        if op.is("CS") {
+                            gs.stroke_pattern = pattern;
+                            if !pattern {
+                                gs.stroke_name = None;
+                            }
+                        } else {
+                            gs.fill_pattern = pattern;
+                            if !pattern {
+                                gs.fill_name = None;
+                            }
+                        }
+                    }
+                    b"SCN" | b"scn" => {
+                        let selected = op.operands.iter().rev().find_map(Object::as_name).map(|n| n.to_vec());
+                        if op.is("SCN") {
+                            gs.stroke_name = selected;
+                        } else {
+                            gs.fill_name = selected;
+                        }
+                    }
+                    b"G" | b"RG" | b"K" => {
+                        gs.stroke_pattern = false;
+                        gs.stroke_name = None;
+                    }
+                    b"g" | b"rg" | b"k" => {
+                        gs.fill_pattern = false;
+                        gs.fill_name = None;
+                    }
+                    b"Tr" => {
+                        gs.render_mode = op.num(0).unwrap_or(0.0) as i64;
+                    }
+                    _ => {}
+                }
                 if hidden_now {
                     if op.is("sh")
                         && let Some(name) = op.name(0)
@@ -2088,11 +2290,42 @@ fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &
                     {
                         stripped_shadings.push(name.to_vec());
                     }
+                    let o = op.op.as_slice();
+                    let path_fill = matches!(o, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*");
+                    let path_stroke = matches!(o, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
+                    if path_fill
+                        && gs.fill_pattern
+                        && let Some(n) = gs.fill_name.as_deref()
+                    {
+                        push_pattern(n);
+                    }
+                    if path_stroke
+                        && gs.stroke_pattern
+                        && let Some(n) = gs.stroke_name.as_deref()
+                    {
+                        push_pattern(n);
+                    }
+                    if matches!(o, b"Tj" | b"TJ" | b"'" | b"\"") {
+                        let fill = matches!(gs.render_mode, 0 | 2 | 4 | 6);
+                        let stroke = matches!(gs.render_mode, 1 | 2 | 5 | 6);
+                        if fill
+                            && gs.fill_pattern
+                            && let Some(n) = gs.fill_name.as_deref()
+                        {
+                            push_pattern(n);
+                        }
+                        if stroke
+                            && gs.stroke_pattern
+                            && let Some(n) = gs.stroke_name.as_deref()
+                        {
+                            push_pattern(n);
+                        }
+                    }
                 } else {
                     out.push(op);
                 }
             }
         }
     }
-    (out, removed, stripped_shadings)
+    StrippedHidden { ops: out, blocks: removed, shadings: stripped_shadings, patterns: stripped_patterns }
 }

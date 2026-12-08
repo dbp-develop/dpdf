@@ -569,6 +569,181 @@ fn tiling_pattern_properties_lose_replacement_text_under_a_mark() {
     assert!(!bytes.windows(b"SECRET".len()).any(|w| w == b"SECRET"), "pattern text survived");
 }
 
+/// Form paints local `/P1` then restores inherited page `/P1` via `q`/`Q`. Both must be rewritten;
+/// name-only dedupe must not skip the restored inherited fill.
+#[test]
+fn q_restore_rewrites_inherited_and_local_pattern_separately() {
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETPAGEQBOTH) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETFORMQBOTH) Tj ET",
+    );
+    // Local paint first (clears from_caller), then Q restores inherited page colour for the second fill.
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Pattern << /P1 10 0 R >> >>",
+        b"q /Pattern cs /P1 scn 0 0 100 100 re f Q 150 150 100 100 re f",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn /Fm1 Do", "/Pattern << /P1 7 0 R >> /XObject << /Fm1 8 0 R >>", vec![page_pat, form, form_pat]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETPAGEQBOTH".len()).any(|w| w == b"SECRETPAGEQBOTH"), "inherited page Pattern survived q/Q dedupe skip");
+    assert!(!bytes.windows(b"SECRETFORMQBOTH".len()).any(|w| w == b"SECRETFORMQBOTH"), "form-local Pattern survived");
+}
+
+/// Inherited caller `/P1` rewrite must not delete/overwrite a form-local `/P1` on cleaned_res.
+#[test]
+fn inherited_pattern_rewrite_does_not_clobber_form_local_pattern() {
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETPAGECLOB!!) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SAFEFORMLOCAL!!) Tj ET",
+    );
+    // Inherited fill under the mark dooms the page Pattern; a later local `/P1` paint outside the
+    // mark must keep the form-local entry (inherited install must not delete/overwrite it).
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Pattern << /P1 9 0 R >> >>",
+        b"0 0 100 100 re f q 1 0 0 1 200 200 cm /Pattern cs /P1 scn 0 0 50 50 re f Q",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn /Fm1 Do", "/Pattern << /P1 7 0 R >> /XObject << /Fm1 8 0 R >>", vec![page_pat, form, form_pat]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETPAGECLOB!!".len()).any(|w| w == b"SECRETPAGECLOB!!"), "page Pattern cell survived");
+    assert!(bytes.windows(b"SAFEFORMLOCAL!!".len()).any(|w| w == b"SAFEFORMLOCAL!!"), "form-local /P1 was clobbered by inherited rewrite install");
+}
+
+/// Nested form must resolve inherited page `/P1` via caller_patterns, not the outer form's local map.
+#[test]
+fn nested_form_keeps_page_pattern_map_through_outer_local_shadow() {
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETPAGENEST!!) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SAFEFORMNEST!!!!) Tj ET",
+    );
+    let inner = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"0 0 100 100 re f");
+    let outer = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Pattern << /P1 10 0 R >> /XObject << /FmInner 9 0 R >> >>",
+        b"/FmInner Do",
+    );
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn /FmOuter Do",
+        "/Pattern << /P1 7 0 R >> /XObject << /FmOuter 8 0 R >>",
+        vec![page_pat, outer, inner, form_pat],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETPAGENEST!!".len()).any(|w| w == b"SECRETPAGENEST!!"), "page Pattern survived nested Do shadow");
+    assert!(bytes.windows(b"SAFEFORMNEST!!!!".len()).any(|w| w == b"SAFEFORMNEST!!!!"), "outer form-local Pattern was wrongly rewritten");
+}
+
+/// Form-local Pattern inherited by a child must not bubble as an inherited rewrite onto the page.
+#[test]
+fn form_local_inherited_rewrite_does_not_bubble_to_page() {
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (CALLERKEEPBUBBLE) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETFORMBUBBLE) Tj ET",
+    );
+    let inner = stream("/Type /XObject /Subtype /Form /BBox [0 0 80 80]", b"0 0 80 80 re f");
+    // Outer selects its local /P1 then Do's a resource-less child (inherits form-local colour).
+    let outer = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 80 80] /Resources << /Pattern << /P1 10 0 R >> /XObject << /FmInner 9 0 R >> >>",
+        b"/Pattern cs /P1 scn /FmInner Do",
+    );
+    let mut doc = one_page(
+        b"q 1 0 0 1 0 0 cm /FmOuter Do Q /Pattern cs /P1 scn 200 200 80 80 re f",
+        "/Pattern << /P1 7 0 R >> /XObject << /FmOuter 8 0 R >>",
+        vec![page_pat, outer, inner, form_pat],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 80.0, 80.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETFORMBUBBLE".len()).any(|w| w == b"SECRETFORMBUBBLE"), "form Pattern cell survived");
+    assert!(bytes.windows(b"CALLERKEEPBUBBLE".len()).any(|w| w == b"CALLERKEEPBUBBLE"), "page /P1 was bubbled-over by form-local inherited rewrite");
+}
+
+/// Hidden-layer sanitize must doom Pattern paint under an off OC, not only `sh` shadings.
+#[test]
+fn sanitizing_hidden_layers_dooms_pattern_paint() {
+    use crate::sanitize::{Hidden, remove_hidden};
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETHIDPAT!!) Tj ET",
+    );
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /L1 7 0 R >> /Pattern << /P1 8 0 R >> >> >>".to_vec(),
+        stream("", b"/OC /L1 BDC /Pattern cs /P1 scn 0 0 300 300 re f EMC"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /OCG /Name (Secret layer) >>".to_vec(),
+        pattern,
+    ]);
+    remove_hidden(&mut doc, &[Hidden::HiddenLayers]).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETHIDPAT!!".len()).any(|w| w == b"SECRETHIDPAT!!"), "hidden-layer Pattern cell survived sanitize");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_none_or(|d| !d.contains(b"P1")), "hidden-layer Pattern entry survived: {pat:?}");
+}
+
+/// Resource-less form under two Foreign parents with different ColorSpace bindings must not share a memo slot.
+#[test]
+fn pattern_scan_memo_distinguishes_foreign_parent_resources() {
+    let secret = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETMERES!!) Tj ET",
+    );
+    // Shared resource-less leaf. Under FmA, `/CS1` is DeviceRGB (not Pattern) so the paint does not
+    // keep page `/P1`. Under FmB, `/CS1` is Pattern and `/P1` is form-local — wait, Foreign scn
+    // never counts as holder. So leaf must paint with *inherited* holder colour, and parents must
+    // differ in a nested Do target that only B resolves to a painter…
+    // Leaf paints inherited colour only (`re f`). Parents differ by whether they clear colour first.
+    // That is gs-state, already in the key.
+    //
+    // Concrete: leaf does `/N Do`. FmA maps `/N` to an empty form; FmB maps `/N` to a form that
+    // paints with inherited Pattern colour. Same leaf ObjRef, different parent XObject bindings.
+    let nest_empty = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"q Q");
+    let nest_paint = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"0 0 50 50 re f");
+    let leaf = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"/N Do");
+    let fa = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /XObject << /L 11 0 R /N 9 0 R >> >>", b"/L Do");
+    let fb = stream("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /XObject << /L 11 0 R /N 10 0 R >> >>", b"/L Do");
+    let mut doc = one_page(
+        // Doom page P1 under mark; surviving Dos still run under Pattern colour. still_used must
+        // see FmB→leaf→nest_paint; a stale false memo from FmA (N=empty) would drop the cleaned cell.
+        b"/Pattern cs /P1 scn 0 0 40 40 re f /FmA Do /FmB Do",
+        "/Pattern << /P1 7 0 R >> /XObject << /FmA 8 0 R /FmB 12 0 R >>",
+        // 7 secret, 8 FmA, 9 nest_empty, 10 nest_paint, 11 leaf, 12 FmB
+        vec![secret, fa, nest_empty, nest_paint, leaf, fb],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 40.0, 40.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETMERES!!".len()).any(|w| w == b"SECRETMERES!!"), "pattern cell text survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_some_and(|d| d.contains(b"P1")), "cleaned pattern dropped via stale Foreign memo: {pat:?}");
+}
+
 /// A form's own `/Pattern /P1` must not keep the caller's doomed `/P1` linked after redaction.
 #[test]
 fn form_local_pattern_name_does_not_keep_caller_doomed_pattern() {
