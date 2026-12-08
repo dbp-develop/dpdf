@@ -380,6 +380,10 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let text = String::from_utf8_lossy(&entry.data);
+        let is_markup = name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml");
+        if is_markup && xml_has_unsafe_markup(&text) {
+            return None;
+        }
         if name_lower.ends_with(".rels") && rels_has_unsafe_ole_or_control_type(&text) {
             return None;
         }
@@ -394,9 +398,7 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
             entry.data
         };
         // Fail closed: residual external attrs after scrubbing.
-        if (name_lower.ends_with(".rels") || name_lower.ends_with(".xml") || name_lower.ends_with(".rdf") || name_lower.ends_with(".vml"))
-            && package_text_still_dangerous(&String::from_utf8_lossy(&data))
-        {
+        if is_markup && package_text_still_dangerous(&String::from_utf8_lossy(&data)) {
             return None;
         }
         cleaned.push(Entry { name: entry.name, data });
@@ -406,7 +408,8 @@ fn scrub_office_package(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// OLE/ActiveX/VBA/HTML/MHT/SVG anywhere in the package — not only under `/embeddings/`.
 fn part_is_unsafe_for_sidecar(name: &str) -> bool {
-    let name_lower = name.to_ascii_lowercase();
+    // Normalize `\` so Windows-style ZIP names cannot bypass segment checks.
+    let name_lower = name.to_ascii_lowercase().replace('\\', "/");
     let name = name_lower.trim_start_matches('/');
     if name.split('/').any(|seg| seg == "embeddings" || seg == "activex") {
         return true;
@@ -446,7 +449,8 @@ fn relationship_type_is_unsafe_ole_or_control(ty_lower: &str) -> bool {
 
 /// Field/DDE/WEBSERVICE content in element text / CDATA (not tag names or attributes).
 fn xml_has_unsafe_external_content(text: &str) -> bool {
-    let upper = xml_character_data(text).to_ascii_uppercase();
+    // Decode char refs so `&#87;EBSERVICE` / `&#68;DEAUTO` cannot bypass substring checks.
+    let upper = decode_xml_char_refs(&xml_character_data(text)).to_ascii_uppercase();
     if upper.contains("WEBSERVICE")
         || upper.contains("INCLUDETEXT")
         || upper.contains("INCLUDEPICTURE")
@@ -464,6 +468,74 @@ fn xml_has_unsafe_external_content(text: &str) -> bool {
         return true;
     }
     classic_excel_dde_formula(&upper)
+}
+
+/// Refuse DOCTYPE/ENTITY, dangerous PIs, and unclosed tags (fail closed for XXE / scrub skips).
+fn xml_has_unsafe_markup(xml: &str) -> bool {
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        let after = rest.get(lt..).unwrap_or_default();
+        if after.starts_with("<!--") {
+            let end = after.find("-->").map(|i| i.saturating_add(3)).unwrap_or(after.len());
+            if end == after.len() && !after.contains("-->") {
+                return true;
+            }
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<?") {
+            let end = after.find("?>").map(|i| i.saturating_add(2)).unwrap_or(after.len());
+            if end == after.len() && !after.contains("?>") {
+                return true;
+            }
+            let pi = after.get(..end).unwrap_or_default();
+            if processing_instruction_is_unsafe(pi) {
+                return true;
+            }
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            let end = after.find("]]>").map(|i| i.saturating_add(3)).unwrap_or(after.len());
+            if end == after.len() && !after.contains("]]>") {
+                return true;
+            }
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        if after.starts_with("<!") {
+            // DOCTYPE / ENTITY / conditional sections — refuse (external subset / XXE).
+            return true;
+        }
+        if after.starts_with("</") {
+            let end = after.find('>').map(|i| i.saturating_add(1)).unwrap_or(after.len());
+            if end == after.len() && !after.contains('>') {
+                return true;
+            }
+            rest = after.get(end..).unwrap_or_default();
+            continue;
+        }
+        let Some(end) = end_of_start_tag(after) else {
+            return true;
+        };
+        rest = after.get(end..).unwrap_or_default();
+    }
+    false
+}
+
+fn processing_instruction_is_unsafe(pi: &str) -> bool {
+    let lower = pi.to_ascii_lowercase();
+    // Keep the XML declaration; refuse stylesheet and any PI with an external reference.
+    if lower.starts_with("<?xml") && !lower.starts_with("<?xml-stylesheet") {
+        let after_xml = lower.get(5..).unwrap_or_default();
+        if after_xml.starts_with(|c: char| c.is_whitespace() || c == '?') {
+            return false;
+        }
+    }
+    if lower.starts_with("<?xml-stylesheet") {
+        return true;
+    }
+    lower.contains("href=") || lower.contains("file:") || lower.contains("http:") || lower.contains("https:")
 }
 
 /// Concatenate character data and CDATA so tag names like `w:hyperlink` are not scanned.
@@ -544,6 +616,9 @@ fn classic_excel_dde_formula(upper: &str) -> bool {
 
 /// True when scrubbed XML still has external link attributes inside tags.
 fn package_text_still_dangerous(text: &str) -> bool {
+    if xml_has_unsafe_markup(text) {
+        return true;
+    }
     for_each_start_tag(text, |tag| {
         if relationship_element_still_external(tag) {
             return true;
@@ -598,7 +673,8 @@ fn attr_value_is_dangerous(name: &str, value: &str) -> bool {
         return href_is_external(value);
     }
     // Non-link attrs: only scheme/UNC/drive filesystem URLs (not OPC PartName paths).
-    filesystem_scheme_or_drive(value)
+    // Case-fold so `FILE:` / `SmB:` cannot bypass scrubbing.
+    filesystem_scheme_or_drive(&value.to_ascii_lowercase())
 }
 
 fn is_linkish_attr(name: &str) -> bool {
@@ -618,8 +694,12 @@ fn http_url(value: &str) -> bool {
     lower.starts_with("http:") || lower.starts_with("https:")
 }
 
-/// Walk start tags only (skip text, comments, PIs, end tags). Returns true if `f` ever returns true.
+/// Walk start tags only (skip text, comments, safe PIs, end tags). Returns true if `f` ever returns true.
+/// DOCTYPE/ENTITY/dangerous PIs/unclosed tags are treated as dangerous (return true).
 fn for_each_start_tag(xml: &str, mut f: impl FnMut(&str) -> bool) -> bool {
+    if xml_has_unsafe_markup(xml) {
+        return true;
+    }
     let mut rest = xml;
     while let Some(lt) = rest.find('<') {
         let after = rest.get(lt..).unwrap_or_default();
@@ -644,7 +724,7 @@ fn for_each_start_tag(xml: &str, mut f: impl FnMut(&str) -> bool) -> bool {
             continue;
         }
         let Some(end) = end_of_start_tag(after) else {
-            break;
+            return true;
         };
         let tag = after.get(..end).unwrap_or_default();
         if f(tag) {
@@ -851,8 +931,8 @@ fn href_is_external(value: &str) -> bool {
     lower.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-fn filesystem_scheme_or_drive(lower: &str) -> bool {
-    let lower = lower.trim();
+fn filesystem_scheme_or_drive(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
     // Do not treat generic `http(s)://` here — OOXML `Type` / `ContentType` / `xmlns` use those.
     if lower.starts_with("file:")
         || lower.starts_with("smb:")
@@ -869,7 +949,8 @@ fn filesystem_scheme_or_drive(lower: &str) -> bool {
 
 /// OPC part names (`/word/...`, `/ppt/...`) — legal leading `/`, not host filesystem paths.
 fn is_opc_package_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
+    // Treat `\` like `/` so `/word\..\..\etc\passwd` is not accepted as OPC.
+    let lower = path.trim().to_ascii_lowercase().replace('\\', "/");
     if !lower.starts_with('/') || lower.contains("://") {
         return false;
     }
@@ -938,8 +1019,12 @@ fn scrub_xml_external_urls(xml: &str) -> String {
             rest = after.get(end..).unwrap_or_default();
             continue;
         }
+        if after.starts_with("<!") {
+            // Caller should have refused via `xml_has_unsafe_markup`; drop the rest.
+            return out;
+        }
         let Some(end) = end_of_start_tag(after) else {
-            out.push_str(after);
+            // Unclosed start tag: do not append the remainder (fail closed).
             return out;
         };
         let tag = after.get(..end).unwrap_or_default();
@@ -1891,6 +1976,8 @@ mod tests {
         assert!(part_is_unsafe_for_sidecar("word/oleobject1.bin"));
         assert!(part_is_unsafe_for_sidecar("word/media/oleObject1.bin"));
         assert!(part_is_unsafe_for_sidecar("embeddings/oleObject1.bin"));
+        assert!(part_is_unsafe_for_sidecar(r"embeddings\oleObject1.bin"));
+        assert!(part_is_unsafe_for_sidecar(r"activex\control1.xml"));
         assert!(!part_is_unsafe_for_sidecar("word/media/image1.png"));
 
         let mut out = Vec::new();
@@ -2007,6 +2094,49 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("OpenDocument") || msg.contains("odt"), "{msg}");
         assert!(!msg.to_ascii_lowercase().contains("install libreoffice"), "{msg}");
+    }
+
+    #[test]
+    fn mixed_case_file_scheme_in_non_link_attr_is_dangerous() {
+        assert!(filesystem_scheme_or_drive("FILE:///etc/passwd"));
+        assert!(filesystem_scheme_or_drive("SmB://server/share"));
+        assert!(attr_value_is_dangerous("alt", "FILE:///tmp/x"));
+        let xml = r#"<draw alt="FILE:///etc/passwd" keep="ok.png"/>"#;
+        let scrubbed = scrub_xml_external_urls(xml);
+        assert!(!scrubbed.contains("FILE:///etc/passwd"), "{scrubbed}");
+        assert!(!scrubbed.contains("/etc/passwd"), "{scrubbed}");
+        assert!(scrubbed.contains("keep=\"ok.png\""), "{scrubbed}");
+        assert!(!package_text_still_dangerous(&scrubbed), "{scrubbed}");
+    }
+
+    #[test]
+    fn doctype_stylesheet_and_unclosed_tags_are_refused() {
+        assert!(xml_has_unsafe_markup(r#"<!DOCTYPE foo [<!ENTITY x SYSTEM "file:///etc/passwd">]><a/>"#));
+        assert!(xml_has_unsafe_markup(r#"<?xml-stylesheet type="text/xsl" href="file:///evil.xsl"?><a/>"#));
+        assert!(xml_has_unsafe_markup(r#"<a href="file:///etc/passwd""#));
+        assert!(!xml_has_unsafe_markup(r#"<?xml version="1.0"?><a href="media/ok.png"/>"#));
+        assert!(package_text_still_dangerous(r#"<!DOCTYPE foo [<!ENTITY x SYSTEM "file:///etc/passwd">]><a/>"#));
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        store_entry(&mut out, &mut central, "word/document.xml", br#"<!DOCTYPE foo [<!ENTITY x SYSTEM "file:///etc/passwd">]><w:document/>"#);
+        let zip = finish_zip(&mut out, &mut central, 1);
+        assert!(scrub_office_package(&zip).is_none());
+    }
+
+    #[test]
+    fn entity_encoded_webservice_and_dde_are_detected() {
+        assert!(xml_has_unsafe_external_content(r#"<f>&#87;EBSERVICE("http://evil")</f>"#));
+        assert!(xml_has_unsafe_external_content(r#"<f>&#68;DEAUTO</f>"#));
+        assert!(xml_has_unsafe_external_content(r#"<w:instrText>&#73;NCLUDETEXT "C:\secret.txt"</w:instrText>"#));
+    }
+
+    #[test]
+    fn opc_path_rejects_backslash_parent_segments() {
+        assert!(!is_opc_package_path(r"/word\..\..\etc\passwd"));
+        assert!(target_is_external(r"/word\..\..\etc\passwd"));
+        assert!(!is_opc_package_path("/word/../etc/passwd"));
+        assert!(is_opc_package_path("/word/media/image1.png"));
     }
 
     #[test]
