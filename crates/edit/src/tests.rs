@@ -5542,6 +5542,36 @@ fn stream_safe_memo_does_not_reuse_depth_truncated_results() {
     );
 }
 
+/// A cyclic property graph must stop at the first revisit of an object number. Depth-keyed memo
+/// alone cannot catch this (the recursive call always uses a smaller depth).
+#[test]
+fn stream_safe_dict_breaks_cycles_without_unrolling_depth() {
+    // Self-loop 7 → 7. Without a path-only visiting set, the cycle unrolls until depth=0 and
+    // `cycle-mark` is copied once per level.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 7 0 R >>".into(),
+        "<< /To 7 0 R /Mark (cycle-mark) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(512)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited cycle"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited cycle", "{joined}");
+    let marks = joined.matches("cycle-mark").count();
+    assert_eq!(marks, 1, "cycle must not unroll into repeated marks: {joined}");
+}
+
 /// Inlining a named property list must deep-resolve nested refs (`/Alt`, …). Leaving `n 0 R`
 /// inside a content-stream BDC operand is invalid PDF.
 #[test]

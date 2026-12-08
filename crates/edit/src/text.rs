@@ -10,7 +10,7 @@
 //! otherwise it is set in Helvetica (WinAnsi), and the result says the font was substituted.
 //! Reflowing a paragraph to a new width is not done here (see `edit.text-reflow`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pdfcraft_content::{Matrix, Op, Pieces, parse, serialize_ops};
@@ -2113,9 +2113,12 @@ fn stream_safe_budget() -> usize {
 }
 
 struct StreamSafeWalk {
-    /// Memo keyed by (object number, remaining depth). Depth matters: a truncated result at low
-    /// depth must not be reused for a shallower reference to the same object.
+    /// Completed results keyed by (object number, remaining depth). Depth matters: a truncated
+    /// result at low depth must not be reused for a shallower reference to the same object.
     memo: HashMap<(u32, u8), Object>,
+    /// Object numbers currently on the resolution stack. Keyed by number only so a cycle is
+    /// caught even when the recursive call uses a smaller remaining depth (memo keys would miss).
+    visiting: HashSet<u32>,
     nodes: usize,
     budget: usize,
 }
@@ -2145,7 +2148,7 @@ fn object_expand_cost(o: &Object) -> usize {
 /// shared ones at a given depth, charge clone expansion against the node budget, drop streams,
 /// and abort the whole walk when the budget is exceeded.
 fn stream_safe_dict(doc: &Document, dict: &Dict) -> Option<Dict> {
-    let mut walk = StreamSafeWalk { memo: HashMap::new(), nodes: 0, budget: stream_safe_budget() };
+    let mut walk = StreamSafeWalk { memo: HashMap::new(), visiting: HashSet::new(), nodes: 0, budget: stream_safe_budget() };
     match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut walk)? {
         Object::Dict(d) => Some(d),
         _ => None,
@@ -2163,10 +2166,21 @@ fn stream_safe_object(doc: &Document, o: &Object, depth: u8, walk: &mut StreamSa
             charge_nodes(walk, object_expand_cost(&cached))?;
             return Some(cached);
         }
+        // Cycle: same object is already being resolved higher on the stack (any depth).
+        if walk.visiting.contains(&r.num) {
+            charge_nodes(walk, 1)?;
+            return Some(Object::Null);
+        }
         charge_nodes(walk, 1)?;
-        // Cycle guard for this (num, depth); replaced with the real value on the way back.
-        walk.memo.insert(key, Object::Null);
-        let resolved = stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), walk)?;
+        walk.visiting.insert(r.num);
+        let resolved = match stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), walk) {
+            Some(o) => o,
+            None => {
+                walk.visiting.remove(&r.num);
+                return None;
+            }
+        };
+        walk.visiting.remove(&r.num);
         walk.memo.insert(key, resolved.clone());
         return Some(resolved);
     }
