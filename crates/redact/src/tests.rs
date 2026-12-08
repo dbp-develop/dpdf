@@ -2605,6 +2605,35 @@ fn rewritten_form_drops_pieceinfo_and_af() {
     assert!(!bytes.windows(b"LEAK_FORM_AF_FILE!".len()).any(|w| w == b"LEAK_FORM_AF_FILE!"), "form AF payload survived rewrite");
 }
 
+/// Mark hits the form BBox but no operators change (empty stream): still force rewrite to drop
+/// `/PieceInfo` / `/AF` (Security r4849252043). Content-change-only strip is not enough.
+#[test]
+fn form_pieceinfo_stripped_when_mark_hits_bbox_but_content_unchanged() {
+    // Empty form: BBox under the mark, no operators to rewrite.
+    let form =
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /PieceInfo << /App << /Private (LEAK_FORM_SKIP_PIECE) >> >> /AF [8 0 R]", b"");
+    let mut doc = one_page(b"/Fm1 Do", "/XObject << /Fm1 7 0 R >>", vec![form, stream("/Type /EmbeddedFile", b"LEAK_FORM_SKIP_AF!!")]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]], "");
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 100.0, 100.0]]) >= 1, "verify must count form PieceInfo/AF as residue when BBox is under a mark");
+    let report = apply(&mut doc, None).unwrap();
+    assert!(report.forms_rewritten >= 1, "expected force-rewrite for private extras: {report:?}");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"LEAK_FORM_SKIP_PIECE".len()).any(|w| w == b"LEAK_FORM_SKIP_PIECE"), "form PieceInfo survived content-unchanged skip");
+    assert!(!bytes.windows(b"LEAK_FORM_SKIP_AF!!".len()).any(|w| w == b"LEAK_FORM_SKIP_AF!!"), "form AF payload survived content-unchanged skip");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let xo = res.get(b"XObject").and_then(|x| saved.resolve(x).as_dict().cloned()).unwrap_or_default();
+    for (_, v) in xo.iter() {
+        let Some(r) = v.as_ref() else { continue };
+        let Object::Stream(s) = &*saved.get(r) else { continue };
+        if s.dict.name(b"Subtype") == Some(b"Form") {
+            assert!(!s.dict.contains(b"PieceInfo"), "rewritten form kept /PieceInfo");
+            assert!(!s.dict.contains(b"AF"), "rewritten form kept /AF");
+        }
+    }
+}
+
 /// Soft keep for replacement-less names must not spare hard `doom_pattern_entry` cases: a Type 2
 /// shading pattern stays unlinked even when surviving content outside the mark still paints it
 /// (Bugbot r4849129770). Soft-keep-all would leave the secret samples linked.

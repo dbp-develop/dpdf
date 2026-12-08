@@ -145,6 +145,11 @@ fn strip_xobject_private_keys(dict: &mut Dict) {
     dict.remove(b"OPI");
 }
 
+/// Form/tiling must still rewrite when content is unchanged but these extras would survive.
+fn xobject_has_private_extras(dict: &Dict) -> bool {
+    dict.contains(b"PieceInfo") || dict.contains(b"AF") || dict.contains(b"Metadata") || dict.contains(b"OPI")
+}
+
 /// Pattern colour inherited by a nested form XObject (ISO 32000 form execution).
 ///
 /// Fill and stroke each carry their own resolve map: one channel may still be ISO-inherited from
@@ -2032,7 +2037,13 @@ fn xobject(
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
+            // Mark hit this form's BBox (or cover_all). Mirror image `needs_rewrite`: private
+            // extras force a strip even when operators are unchanged.
+            let strip_private = xobject_has_private_extras(&s.dict);
             if scope.mode == Mode::Verify {
+                if strip_private {
+                    out.residue = out.residue.saturating_add(1);
+                }
                 return None;
             }
             let new_data = inner.streams.into_iter().next().flatten();
@@ -2043,6 +2054,7 @@ fn xobject(
                 && form_replaced_patterns.is_empty()
                 && form_candidate_dooms.is_empty()
                 && inner.replaced_shadings.is_empty()
+                && !strip_private
             {
                 return None;
             }
