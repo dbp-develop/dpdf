@@ -543,6 +543,8 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let preparing = app.is_preparing();
     // Taken before the panel borrows `app` fields for its body.
     let land_right_panel = app.take_keyboard_landing(crate::keyboard_nav::KeyboardLanding::RightPanel);
+    // A dialog, prompt or the palette owns the keyboard: the panel leaves Escape / Alt+arrows to it.
+    let modal = app.modal_open() || app.palette_open;
     {
         let Some(doc) = app.session.get(id) else { return };
         let info = &doc.info;
@@ -553,8 +555,6 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         let tags_state = &mut app.tags_state;
         let compare = &app.compare;
         let comment_allowed = doc.allows_annotation();
-        // A dialog or the palette owns the keyboard: the panel leaves Escape to it.
-        let modal = app.dialog.is_some() || app.palette_open;
         egui::Frame::NONE
             .fill(t.panel)
             .inner_margin(egui::Margin { left: 14, right: 12, top: 12, bottom: 8 })
@@ -740,7 +740,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     RightPanel::Tags => {
                         let tags = tags_state.tags(doc);
                         let content = tags_state.content(doc);
-                        let (page, edit) = crate::tags_ui::panel(ui, &t, id, &tags, &content, tags_state, doc.allows_modification());
+                        let (page, edit) = crate::tags_ui::panel(ui, &t, id, &tags, &content, tags_state, doc.allows_modification() && !modal);
                         if let Some(page) = page {
                             nav = Some(Nav::Page(page));
                         }

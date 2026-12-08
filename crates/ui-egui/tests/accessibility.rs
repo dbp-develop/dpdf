@@ -530,3 +530,64 @@ fn alt_arrows_reorder_tags_while_a_tag_row_button_keeps_focus() {
     assert_eq!(doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>(), [6, 8, 7]);
     assert_eq!(doc.can_undo(), Some("Move object"));
 }
+
+#[test]
+fn alt_arrows_do_not_reorder_tags_behind_a_dialog_or_with_extra_modifiers() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("figures.pdf", None, FIGURES.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state_mut().execute("a11y.tags"));
+    h.run_steps(2);
+    h.get_by_label("Photo · 8").click();
+    h.run_steps(2);
+    h.get_by_label("Photo · 8").focus();
+    h.run_steps(2);
+    let before = {
+        let s = h.state();
+        let doc = s.session.get(s.views[0].id).unwrap();
+        doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>()
+    };
+    assert_eq!(before, [6, 7, 8]);
+
+    // A dialog owns the keyboard: Alt+↑ must not reorder tags underneath.
+    h.state_mut().dialog = Some(Dialog::About);
+    h.run_steps(2);
+    assert!(h.state().dialog.is_some());
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowUp);
+    h.run_steps(3);
+    {
+        let s = h.state();
+        let doc = s.session.get(s.views[0].id).unwrap();
+        assert_eq!(doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>(), before);
+        assert_eq!(doc.can_undo(), None, "no MoveTag behind a dialog");
+    }
+
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    // Command palette owns the keyboard the same way.
+    h.state_mut().palette_open = true;
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowUp);
+    h.run_steps(3);
+    {
+        let s = h.state();
+        let doc = s.session.get(s.views[0].id).unwrap();
+        assert_eq!(doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>(), before);
+        assert_eq!(doc.can_undo(), None, "no MoveTag behind the command palette");
+    }
+    h.state_mut().palette_open = false;
+    h.run_steps(2);
+    // Extra modifiers must not match: matches_exact(ALT) rejects Shift/Ctrl/Cmd+Alt.
+    h.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::ArrowUp);
+    h.run_steps(3);
+    {
+        let s = h.state();
+        let doc = s.session.get(s.views[0].id).unwrap();
+        assert_eq!(doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>(), before);
+        assert_eq!(doc.can_undo(), None, "Shift+Alt+↑ must not reorder");
+    }
+}

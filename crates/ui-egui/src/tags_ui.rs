@@ -120,6 +120,10 @@ impl State {
 }
 
 /// The chosen page and an edit to apply after the panel releases its document borrow.
+///
+/// Callers clear `can_edit` while a dialog, prompt or the command palette owns the keyboard
+/// ([`crate::PdfCraftApp::modal_open`] / `palette_open`): the Tags panel paints before those
+/// overlays, so Alt+↑/↓ must not rely on egui's modal layer alone.
 pub(crate) fn panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -218,10 +222,20 @@ pub(crate) fn panel(
         }
     });
     let (mut earlier, mut later, mut artifact) = (false, false, false);
-    // Alt+↑ / Alt+↓ reorder siblings while the Tags panel owns focus. Skip only a real TextEdit
-    // (`egui_wants_keyboard_input` is true for any focused widget, including tag-row buttons).
-    if can_edit && !dirty && !ui.ctx().text_edit_focused() {
-        let (up, down) = ui.input(|i| (i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp), i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown)));
+    // Alt+↑ / Alt+↓ reorder siblings while the Tags panel owns focus. Skip a real TextEdit
+    // (`egui_wants_keyboard_input` is true for any focused widget, including tag-row buttons),
+    // open menus, and egui modals. Callers clear `can_edit` for app dialogs/palette (painted
+    // after this panel). `consume_key` ignores extra Shift, so require `matches_exact(ALT)` —
+    // Shift/Ctrl/Cmd+Alt must not reorder.
+    let ctx = ui.ctx();
+    let overlay = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+    if can_edit && !dirty && !overlay && !ctx.text_edit_focused() {
+        let (up, down) = ui.input_mut(|i| {
+            if !i.modifiers.matches_exact(egui::Modifiers::ALT) {
+                return (false, false);
+            }
+            (i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))
+        });
         if up && before.is_some() {
             earlier = true;
         }
