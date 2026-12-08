@@ -48,8 +48,20 @@ for s in signatures(&doc, &bytes, &trust) {                                // li
   CertID hash matching, validity windows); validation checks embedded evidence against the
   signer's chain and a verified revocation invalidates the signature.
 
-Not yet: revocation fetching (AIA/CRLDP extraction and a fetcher), timestamp-server
-configuration, FieldMDP locks, certificate security, direct PKCS #11 access to tokens.
+- **Timestamp-server preferences:** `timestamp::Server` holds a name and `http(s)://` URL;
+  Preferences and automation tools keep a capped list. Transport is still caller-injected
+  (`TimestampAuthority`); the desktop app and `pdfcraft-cli` supply an opt-in HTTP client
+  only when a URL is given.
+- **Online LTV:** `revocation::fetch_evidence` builds RFC 6960 OCSP requests and walks AIA /
+  CRLDP URLs through a caller-supplied `FetchTransport` (never opens a socket itself). The
+  resulting `dss::Evidence` embeds as before. Missing URLs or failed fetches return clear
+  errors; nothing is fetched unless the caller asks.
+- **PKCS #11:** on native targets, `pkcs11` loads a Cryptoki module from an explicit path
+  (`PDFCRAFT_PKCS11_MODULE`, Preferences, or a tool argument), lists X.509 identities with
+  matching private keys, and signs through `ExternalKey`. Missing modules, empty slots and
+  failed PINs are errors, never panics. CI has no hardware; absence of a module is tested.
+
+Still missing: FieldMDP locks, certificate security, the OS trust store and EU Trusted Lists.
 macOS Keychain and Windows Current User Personal (My) store identities sign through
 `ExternalKey` without exporting private keys. Windows CNG supports RSA PKCS #1 v1.5 and
 ECDSA P-256/P-384; the store integration is tested with software-backed keys. A smart card

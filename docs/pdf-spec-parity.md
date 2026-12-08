@@ -102,15 +102,15 @@ are borrowed; PDF 2.0 additions and most subset standards are missing. **150–2
 |---|---|---|
 | Sub-filters `adbe.pkcs7.detached`, `ETSI.CAdES.detached`; read `adbe.pkcs7.sha1`, `adbe.x509.rsa_sha1` | yes | yes |
 | PAdES B-B | yes | yes (PKCS #12, macOS Keychain, Windows store with PIN) |
-| PAdES B-T (signature timestamp), document timestamps | yes, with configured TSA | partial: works when a TSA is given; no timestamp-server preferences |
-| PAdES B-LT, B-LTA (DSS/VRI, OCSP/CRL) | yes, fetched online | partial: evidence supplied by the caller; no online fetching |
+| PAdES B-T (signature timestamp), document timestamps | yes, with configured TSA | partial: Preferences list + opt-in `timestamp_url` / `sign_timestamp_document`; Sign dialog not yet wired to prefs |
+| PAdES B-LT, B-LTA (DSS/VRI, OCSP/CRL) | yes, fetched online | partial: `sign_embed_ltv` with paths or `fetch:true` (opt-in AIA/CRLDP HTTP); no auto-fetch on open |
 | DocMDP certification | yes | yes |
 | FieldMDP (lock fields) | yes | none |
 | UR3 usage rights | preserved, Reader-extending is Adobe-only | none (P3) |
 | Seed values | yes | none |
 | Validation: chain, key usage, EKU, critical extensions, changes after signing, signed version | yes | yes; name constraints and issuer critical extensions missing |
 | Trust: own store, OS store, AATL, EUTL | yes | own store only; AATL out of scope; OS and EUTL planned |
-| Smart cards and tokens (PKCS #11, CryptoTokenKit) | yes | Windows CNG store (with PIN prompt) only |
+| Smart cards and tokens (PKCS #11, CryptoTokenKit) | yes | Windows CNG (PIN prompt); PKCS #11 module path on native (partial; CI has no hardware) |
 
 ## Subset standards
 
@@ -130,6 +130,7 @@ are borrowed; PDF 2.0 additions and most subset standards are missing. **150–2
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | §12.8: PKCS #11 module path, timestamp-server preferences, opt-in online OCSP/CRL + automation tools |
 | 2026-10-14 | minor | §12.4.4: `/Trans` and `/Dur` read into `DocInfo::transitions` and reported by `doc_info` |
 | 2026-10-11 | minor | §7.6.4: encrypted files we write open in Acrobat (#774, fixed by #836) |
 | 2026-10-10 | major | Created from the code, `vendor/README.md` and `parity/acrobat-features.toml`, against ISO 32000-2 and Acrobat Pro 26.002.21931's documented capabilities |

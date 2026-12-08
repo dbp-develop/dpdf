@@ -469,6 +469,52 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
     });
     ui.add(widgets::checkbox(&mut app.comment_prefs.hide_empty_highlight_hover, tl!("Hide hover previews for highlights without comment text")));
     ui.add_space(8.0);
+    ui.label(egui::RichText::new(tl!("Signatures")).font(theme::semibold(13.0)));
+    ui.label(egui::RichText::new(tl!("Timestamp servers (RFC 3161)")).color(t.text_muted).small());
+    let mut remove = None;
+    for (i, server) in app.timestamp_servers.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                crate::widgets::line(&mut server.name)
+                    .desired_width(120.0)
+                    .hint_text(tl!("Name"))
+                    .char_limit(pdfcraft_engine::sign::TimestampServer::MAX_NAME_CHARS),
+            );
+            ui.add(
+                crate::widgets::line(&mut server.url)
+                    .desired_width(280.0)
+                    .hint_text("https://…")
+                    .char_limit(pdfcraft_engine::sign::TimestampServer::MAX_URL_CHARS),
+            );
+            if widgets::pill_button(ui, tl!("Remove"), false).clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        app.timestamp_servers.remove(i);
+    }
+    if app.timestamp_servers.len() < pdfcraft_engine::sign::TimestampServer::MAX_SERVERS
+        && widgets::pill_button(ui, tl!("Add timestamp server"), false).clicked()
+    {
+        app.timestamp_servers.push(pdfcraft_engine::sign::TimestampServer { name: String::new(), url: String::new() });
+    }
+    ui.label(
+        egui::RichText::new(tl!("Used when signing with a timestamp. dpdf connects only to a server you choose; nothing is contacted by default."))
+            .small()
+            .color(t.text_muted),
+    );
+    ui.horizontal(|ui| {
+        let label = ui.label(tl!("PKCS #11 module"));
+        ui.add(crate::widgets::line(&mut app.pkcs11_module).desired_width(360.0).hint_text("/usr/lib/opensc-pkcs11.so").char_limit(2000))
+            .labelled_by(label.id);
+    });
+    ui.label(
+        egui::RichText::new(tl!("Path to a Cryptoki library for smart cards and USB tokens. Leave empty to use PDFCRAFT_PKCS11_MODULE, or none."))
+            .small()
+            .color(t.text_muted),
+    );
+    ui.add_space(8.0);
     ui.label(egui::RichText::new(tl!("Fill & Sign")).font(theme::semibold(13.0)));
     ui.add(widgets::checkbox(&mut app.flatten_fill_sign_on_save, tl!("Flatten Fill & Sign when saving")));
     ui.label(

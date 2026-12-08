@@ -1,17 +1,34 @@
 //! Revocation evidence (RFC 5280 CRLs, RFC 6960 OCSP): parsing, signature verification and
-//! status lookup for evidence embedded in a DSS or supplied by the caller. Never fetches:
-//! the transport and the choice of evidence stay with the caller.
+//! status lookup for evidence embedded in a DSS or supplied by the caller.
+//!
+//! Online fetching is opt-in through a caller-supplied [`FetchTransport`]: this module builds
+//! OCSP requests and chooses CRL/OCSP URLs from certificate extensions, but never opens a
+//! socket itself.
 
-use crate::der::{Tlv, tag};
+use crate::der::{self, Tlv, tag};
+use crate::dss::Evidence;
 use crate::keys::{self, DigestAlg, PublicKey};
 use crate::x509::Certificate;
 use crate::{SignError, Time};
 
 /// A DER size cap: real CRLs and OCSP responses are far smaller.
 const MAX_EVIDENCE: usize = 2 * 1024 * 1024;
+/// Cap how many URLs we try per certificate when fetching online evidence.
+const MAX_URLS_PER_CERT: usize = 8;
+/// Cap how many certificates in a chain we ask about (leaf towards root).
+const MAX_CHAIN_FETCH: usize = 8;
 
 const ID_PKIX_OCSP_BASIC: &str = "1.3.6.1.5.5.7.48.1.1";
 const EKU_OCSP_SIGNING: &str = "1.3.6.1.5.5.7.3.9";
+
+/// Caller-supplied HTTP (or other) transport for online revocation. The sign crate never
+/// creates sockets; automation and the desktop app inject an explicit, opt-in client.
+pub trait FetchTransport {
+    /// HTTP GET `url`, returning the response body (size-capped by the caller).
+    fn get(&self, url: &str) -> Result<Vec<u8>, SignError>;
+    /// HTTP POST `body` to `url` with the given Content-Type.
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, SignError>;
+}
 
 /// What a piece of revocation evidence says about a certificate at a point in time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +158,110 @@ impl CertId {
             serial: cert.serial.clone(),
         }
     }
+
+    /// Encode as a DER `CertID` (RFC 6960 §4.1.1).
+    pub fn encode(&self) -> Vec<u8> {
+        der::seq(&[&self.hash_alg.algorithm(), &der::octets(&self.issuer_name_hash), &der::octets(&self.issuer_key_hash), &der::uint(&self.serial)])
+    }
+}
+
+/// Build an unsigned OCSP request (RFC 6960 §4.1.1) for `cert` issued by `issuer`.
+pub fn ocsp_request(cert: &Certificate, issuer: &Certificate, hash_alg: DigestAlg) -> Vec<u8> {
+    let req_cert = CertId::build(cert, issuer, hash_alg).encode();
+    let request = der::seq(&[&req_cert]);
+    let tbs = der::seq(&[&der::seq(&[&request])]);
+    der::seq(&[&tbs])
+}
+
+/// Collect online revocation evidence for `chain` (leaf first, then issuers) through `transport`.
+///
+/// Tries each certificate's AIA OCSP URLs first (POST `application/ocsp-request`), then its CRL
+/// distribution-point URLs (GET). Successful responses are returned as [`Evidence`] together with
+/// the chain certificates. A certificate with no usable URL is skipped; if nothing is fetched the
+/// result is an error naming why. Network failures on one URL fall through to the next.
+pub fn fetch_evidence(chain: &[Certificate], transport: &dyn FetchTransport) -> Result<Evidence, SignError> {
+    if chain.len() < 2 {
+        return Err(SignError::Pdf("online LTV needs the signer's certificate and at least one issuer in the chain".into()));
+    }
+    let mut evidence = Evidence::default();
+    for c in chain.iter().take(MAX_CHAIN_FETCH) {
+        if !evidence.certs.iter().any(|b| b == &c.raw) {
+            evidence.certs.push(c.raw.clone());
+        }
+    }
+    let mut tried = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let pairs = chain.len().saturating_sub(1).min(MAX_CHAIN_FETCH.saturating_sub(1));
+    for i in 0..pairs {
+        let cert = &chain[i];
+        let issuer = &chain[i + 1];
+        let ocsp_urls: Vec<&str> = cert.ocsp_urls.iter().map(String::as_str).take(MAX_URLS_PER_CERT).collect();
+        let crl_urls: Vec<&str> = cert.crl_urls.iter().map(String::as_str).take(MAX_URLS_PER_CERT).collect();
+        if ocsp_urls.is_empty() && crl_urls.is_empty() {
+            errors.push(format!("{} has no OCSP or CRL URL", cert.display_name()));
+            continue;
+        }
+        let request = ocsp_request(cert, issuer, DigestAlg::Sha1);
+        let mut got = false;
+        for url in ocsp_urls {
+            tried = tried.saturating_add(1);
+            match transport.post(url, "application/ocsp-request", &request) {
+                Ok(body) => match OcspResponse::parse(&body) {
+                    Ok(parsed) => {
+                        // Accept a parseable response that names this serial; window and
+                        // signature checks happen later during validation / DSS use.
+                        let covers = parsed.responses.iter().any(|r| strip(&r.cert_id.serial) == strip(&cert.serial));
+                        if covers {
+                            if !evidence.ocsps.iter().any(|b| b == &body) {
+                                evidence.ocsps.push(body);
+                            }
+                            got = true;
+                            break;
+                        }
+                        errors.push(format!("OCSP at {url} did not cover {}", cert.display_name()));
+                    }
+                    Err(e) => errors.push(format!("OCSP at {url}: {e}")),
+                },
+                Err(e) => errors.push(format!("OCSP at {url}: {e}")),
+            }
+        }
+        if got {
+            continue;
+        }
+        for url in crl_urls {
+            tried = tried.saturating_add(1);
+            match transport.get(url) {
+                Ok(body) => match CertificateList::parse(&body) {
+                    Ok(crl) => {
+                        if crl.check(cert, issuer, crl.this_update) != RevocationStatus::Unknown {
+                            if !evidence.crls.iter().any(|b| b == &body) {
+                                evidence.crls.push(body);
+                            }
+                            got = true;
+                            break;
+                        }
+                        errors.push(format!("CRL at {url} did not cover {}", cert.display_name()));
+                    }
+                    Err(e) => errors.push(format!("CRL at {url}: {e}")),
+                },
+                Err(e) => errors.push(format!("CRL at {url}: {e}")),
+            }
+        }
+        if !got {
+            errors.push(format!("no usable revocation evidence for {}", cert.display_name()));
+        }
+    }
+    if evidence.ocsps.is_empty() && evidence.crls.is_empty() {
+        let detail = if errors.is_empty() {
+            "no OCSP or CRL URLs on the certificate chain".into()
+        } else {
+            // Cap the joined error so a hostile chain of URLs can't blow up the message.
+            let joined: String = errors.into_iter().take(6).collect::<Vec<_>>().join("; ");
+            if tried == 0 { joined } else { format!("online revocation fetch failed ({tried} attempt(s)): {joined}") }
+        };
+        return Err(SignError::Pdf(detail));
+    }
+    Ok(evidence)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

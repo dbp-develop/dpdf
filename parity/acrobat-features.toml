@@ -5933,11 +5933,11 @@ title = "Sign with PKCS#11 tokens and smart cards"
 area = "H"
 tier = "P1"
 milestone = "M9"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["sign.digital"]
+tools = ["sign_pkcs11_ids", "sign_document"]
+evidence = ["crates/sign/src/pkcs11.rs::missing_module_is_a_clear_error", "crates/automation/tests/automation.rs::digital_ids_signing_and_validation_through_tools"]
+notes = "Native Cryptoki module path (PDFCRAFT_PKCS11_MODULE, Preferences, or tool `module`); lists X.509 identities with matching private keys as pkcs11:<fingerprint>; signs via ExternalKey (RSA SHA-256/384/512, ECDSA P-256/P-384). Missing module, empty slots and failed PIN are clear errors. Not yet: UI picker wiring beyond Preferences path, certificate chain from the token, CI hardware, browser."
 
 [[feature]]
 id = "sign.self-signed-id"
@@ -6114,10 +6114,10 @@ area = "H"
 tier = "P1"
 milestone = "M9"
 status = "partial"
-commands = []
-tools = []
-evidence = ["crates/sign/tests/pdf.rs::a_document_timestamp_covers_the_file_and_validates"]
-notes = "timestamp_document appends a standalone /ETSI.RFC3161 signature dictionary over the whole file; validation discovers and verifies these (imprint, token signature, TSA cert validity) and reports the trusted time. Missing: automation tool and timestamp-server configuration (transport is caller-injected)."
+commands = ["sign.digital"]
+tools = ["sign_timestamp_document"]
+evidence = ["crates/sign/tests/pdf.rs::a_document_timestamp_covers_the_file_and_validates", "crates/automation/tests/automation.rs::timestamp_and_ltv_tools_with_local_evidence"]
+notes = "timestamp_document appends a standalone /ETSI.RFC3161 signature dictionary; sign_timestamp_document takes an explicit timestamp_url (opt-in HTTP). Missing: picking a saved preference server from the UI Sign dialog."
 
 [[feature]]
 id = "sign.timestamp-servers"
@@ -6125,11 +6125,11 @@ title = "Configure timestamp servers"
 area = "H"
 tier = "P1"
 milestone = "M9"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["app.preferences"]
+tools = ["sign_document", "sign_timestamp_document"]
+evidence = ["crates/sign/src/timestamp.rs::timestamp_server_urls_must_be_http_with_a_host", "crates/automation/tests/automation.rs::timestamp_and_ltv_tools_with_local_evidence"]
+notes = "Preferences ▸ Signatures keeps a capped name+URL list (persisted); tools take timestamp_url directly. HTTP/HTTPS only; nothing is contacted unless a URL is chosen. Missing: Sign dialog dropdown wired to the preference list, default-server selection."
 
 [[feature]]
 id = "sign.pades-bt"
@@ -6138,10 +6138,10 @@ area = "H"
 tier = "P1"
 milestone = "M9"
 status = "partial"
-commands = []
-tools = []
-evidence = ["crates/sign/tests/pdf.rs::signing_with_a_timestamp_embeds_a_verified_rfc3161_token"]
-notes = "Sign with an embedded RFC 3161 token (sign_with_timestamp): imprint and TSA signature verified at signing and validation time, trusted time reported. Missing: timestamp-server configuration and a fetcher (transport is caller-injected), the standalone document timestamp, automation tool."
+commands = ["sign.digital"]
+tools = ["sign_document"]
+evidence = ["crates/sign/tests/pdf.rs::signing_with_a_timestamp_embeds_a_verified_rfc3161_token", "crates/automation/tests/automation.rs::timestamp_and_ltv_tools_with_local_evidence"]
+notes = "sign_document timestamp_url embeds an RFC 3161 token (PAdES B-T) through opt-in HTTP. Missing: UI Sign dialog control that uses Preferences servers."
 
 [[feature]]
 id = "sign.ltv"
@@ -6150,10 +6150,10 @@ area = "H"
 tier = "P1"
 milestone = "M9"
 status = "partial"
-commands = []
-tools = []
-evidence = ["crates/sign/tests/pdf.rs::embedding_ltv_evidence_adds_a_dss_and_keeps_signatures_valid", "crates/sign/tests/pdf.rs::an_embedded_verified_revocation_invalidates_the_signature"]
-notes = "dss::embed merges caller-supplied evidence into the catalog /DSS with /VRI entries per signature, deduplicating blobs, as a permitted incremental change; revocation.rs verifies the embedded CRLs and OCSP responses (signature, responder identity, CertID, window) and a verified revocation invalidates the signature. Missing: fetching evidence, automation tool."
+commands = ["sign.digital"]
+tools = ["sign_embed_ltv"]
+evidence = ["crates/sign/tests/pdf.rs::embedding_ltv_evidence_adds_a_dss_and_keeps_signatures_valid", "crates/sign/tests/pdf.rs::an_embedded_verified_revocation_invalidates_the_signature", "crates/automation/tests/automation.rs::timestamp_and_ltv_tools_with_local_evidence"]
+notes = "sign_embed_ltv merges caller-supplied DER and/or fetch:true online OCSP/CRL into /DSS with /VRI. Missing: one-click LTV from the Signatures panel UI."
 
 [[feature]]
 id = "sign.pades-blta"
@@ -6162,10 +6162,10 @@ area = "H"
 tier = "P1"
 milestone = "M9"
 status = "partial"
-commands = []
-tools = []
-evidence = ["crates/sign/tests/pdf.rs::sign_then_ltv_then_timestamp_makes_a_b_lta_file"]
-notes = "The B-LT/B-LTA chain works with caller-supplied evidence: sign, embed DSS (B-LT), then append a document timestamp over the result (B-LTA); earlier signatures stay valid with the store classified as a permitted change. Missing: OCSP/CRL verification of the evidence, re-timestamping automation."
+commands = ["sign.digital"]
+tools = ["sign_embed_ltv", "sign_timestamp_document"]
+evidence = ["crates/sign/tests/pdf.rs::sign_then_ltv_then_timestamp_makes_a_b_lta_file", "crates/automation/tests/automation.rs::timestamp_and_ltv_tools_with_local_evidence"]
+notes = "B-LT/B-LTA chain is reachable headlessly: sign (optional B-T), sign_embed_ltv, sign_timestamp_document. Missing: automated re-timestamping UI and bundled public TSA defaults."
 
 [[feature]]
 id = "sign.ocsp-crl"
@@ -6174,10 +6174,10 @@ area = "H"
 tier = "P1"
 milestone = "M9"
 status = "partial"
-commands = []
-tools = []
-evidence = ["crates/sign/tests/crypto.rs::crls_verify_and_report_revocation", "crates/sign/tests/crypto.rs::ocsp_responses_verify_and_match_the_certificate", "crates/sign/tests/pdf.rs::an_embedded_verified_revocation_invalidates_the_signature"]
-notes = "RFC 5280 CRLs and RFC 6960 OCSP responses are parsed and verified (issuer/responder signature, delegated responder's OCSP-signing EKU, CertID hash match, validity window) and checked against the DSS during validation. Missing: network fetching of fresh evidence and the OS trust store."
+commands = ["sign.digital"]
+tools = ["sign_embed_ltv"]
+evidence = ["crates/sign/tests/crypto.rs::crls_verify_and_report_revocation", "crates/sign/tests/crypto.rs::ocsp_responses_verify_and_match_the_certificate", "crates/sign/tests/crypto.rs::fetch_evidence_uses_caller_transport_and_refuses_empty_chains", "crates/sign/tests/pdf.rs::an_embedded_verified_revocation_invalidates_the_signature"]
+notes = "Parse/verify as before; revocation::fetch_evidence builds OCSP requests and walks AIA/CRLDP through an opt-in FetchTransport (automation HTTP when fetch:true). Missing: OS trust store; automatic fetch during validation (still embed-then-validate)."
 
 [[feature]]
 id = "sign.validate-all"

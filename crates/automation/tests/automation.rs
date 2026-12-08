@@ -4879,6 +4879,28 @@ fn digital_ids_signing_and_validation_through_tools() {
     // A Keychain identity that doesn't exist (macOS) or Keychains at all (elsewhere).
     assert!(matches!(a.call("sign_document", &json!({ "doc": doc, "id": "keychain:No Such Signer", "out": "k.pdf" })), Err(ToolError::Failed(_))));
     assert!(matches!(a.call("sign_document", &json!({ "doc": doc, "id": "windows:No Such Signer", "out": "w.pdf" })), Err(ToolError::Failed(_))));
+    // PKCS #11 without a module / outside --root / missing under root: clear failure, never a panic.
+    assert!(matches!(a.call("sign_pkcs11_ids", &json!({})), Err(ToolError::Failed(_))));
+    assert!(matches!(a.call("sign_pkcs11_ids", &json!({ "module": "/no/such/pkcs11-module.so" })), Err(ToolError::Failed(_))));
+    assert!(matches!(a.call("sign_pkcs11_ids", &json!({ "module": "missing-pkcs11.so" })), Err(ToolError::Failed(_))));
+    assert!(matches!(
+        a.call("sign_document", &json!({ "doc": doc, "id": "pkcs11:deadbeef", "module": "/etc/passwd", "out": "t.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    // Timestamp / LTV tools refuse missing inputs, private hosts, and credentials without opening the network.
+    assert!(matches!(
+        a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "ftp://example.com/tsa", "out": "ts.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(
+        a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "http://127.0.0.1/tsa", "out": "ts.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(
+        a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "https://user:pass@freetsa.org/tsr", "out": "ts.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(a.call("sign_embed_ltv", &json!({ "doc": doc, "out": "ltv.pdf" })), Err(ToolError::InvalidArgs(_))));
     let store = ok(&mut a, "sign_windows_ids", json!({}));
     let ids = store["ids"].as_array().unwrap();
     assert_eq!(store["count"].as_u64().unwrap(), ids.len() as u64);
@@ -4925,6 +4947,43 @@ fn digital_ids_signing_and_validation_through_tools() {
     assert!(matches!(a.call("doc_open_revision", &json!({ "doc": doc, "revision": 4 })), Err(ToolError::Failed(_))));
     assert_eq!(ok(&mut a, "sign_trust", json!({ "clear": true }))["trusted"].as_array().unwrap().len(), 0);
     assert_eq!(ok(&mut a, "sign_list", json!({ "doc": doc }))["signatures"][0]["status"], "unknown");
+}
+
+#[test]
+fn timestamp_and_ltv_tools_with_local_evidence() {
+    use pdfcraft_engine::sign::{self, pkcs12};
+
+    let dir = workdir("signing-tsa-ltv");
+    let mut a = auto(&dir);
+    ok(&mut a, "sign_id_create", json!({ "name": "Ada Lovelace", "key": "p256", "password": "secret12", "path": "ada.p12" }));
+
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    // Loopback / metadata / credentials are refused before any socket opens (SSRF hardening).
+    for bad_url in [
+        "http://127.0.0.1:9/tsa",
+        "http://10.0.0.1/tsa",
+        "http://169.254.169.254/latest/",
+        "http://localhost/tsa",
+        "https://user:pass@example.com/tsa",
+    ] {
+        let err =
+            a.call("sign_document", &json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "timestamp_url": bad_url, "out": "deny.pdf" }));
+        assert!(matches!(err, Err(ToolError::Failed(_))), "{bad_url}: {err:?}");
+    }
+    let signed = ok(&mut a, "sign_document", json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "out": "signed-bb.pdf" }));
+    assert_eq!(signed["signature"]["status"], "unknown");
+
+    // Caller-supplied LTV: PEM cert files are parsed to DER before DSS embed (no network).
+    let doc2 = ok(&mut a, "doc_open", json!({ "path": "signed-bb.pdf" }))["doc"].as_u64().unwrap();
+    let id = pkcs12::open(&std::fs::read(dir.join("ada.p12")).unwrap(), "secret12").unwrap();
+    std::fs::write(dir.join("ada.cer"), sign::x509::to_pem(&id.certificate)).unwrap();
+    let ltv = ok(&mut a, "sign_embed_ltv", json!({ "doc": doc2, "certs": ["ada.cer"], "out": "ltv.pdf" }));
+    assert_eq!(ltv["certs"], 1);
+    assert!(dir.join("ltv.pdf").exists());
+    // fetch: true without an issuer in the chain (self-signed ID) fails clearly — no invented network.
+    let doc3 = ok(&mut a, "doc_open", json!({ "path": "signed-bb.pdf" }))["doc"].as_u64().unwrap();
+    let err = a.call("sign_embed_ltv", &json!({ "doc": doc3, "fetch": true, "out": "fetch.pdf" }));
+    assert!(matches!(err, Err(ToolError::InvalidArgs(_)) | Err(ToolError::Failed(_))), "{err:?}");
 }
 
 /// The decoded text of every visible signature appearance (Helvetica forms) in a signed file.

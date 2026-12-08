@@ -21,6 +21,7 @@ mod content;
 mod conventions;
 pub mod file_access;
 mod forms;
+mod http_sign;
 mod links;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -811,6 +812,18 @@ impl Automation {
             "accessibility_move_tag" => self.accessibility_move_tag(&a)?,
             "sign_id_create" => self.sign_id_create(&a)?,
             "sign_document" => self.sign_document(&a)?,
+            "sign_timestamp_document" => self.sign_timestamp_document(&a)?,
+            "sign_embed_ltv" => self.sign_embed_ltv(&a)?,
+            "sign_pkcs11_ids" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let value = self.sign_pkcs11_ids(&a)?;
+                #[cfg(target_arch = "wasm32")]
+                let value = {
+                    let _ = &a;
+                    return Err(failed("PKCS #11 tokens are not available in the browser"));
+                };
+                value
+            }
             "sign_keychain_ids" => {
                 #[cfg(target_os = "macos")]
                 let ids: Vec<Value> = pdfcraft_engine::sign::keychain::identities(None)

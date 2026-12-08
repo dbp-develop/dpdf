@@ -658,6 +658,10 @@ pub struct PdfCraftApp {
     pub sign_draft: Option<SignDraft>,
     /// Digital ID files the user has created or added.
     pub digital_ids: Vec<DigitalIdEntry>,
+    /// Preferences ▸ Signatures: configured RFC 3161 timestamp servers (name + URL).
+    pub timestamp_servers: Vec<pdfcraft_engine::sign::TimestampServer>,
+    /// Preferences ▸ Signatures: optional PKCS #11 module path (Cryptoki .so/.dylib/.dll).
+    pub pkcs11_module: String,
     /// Signatures panel: expanded entries (field names).
     pub sig_expanded: Vec<String>,
     /// Accessibility Checker: options, the last check, and rules skipped by hand.
@@ -994,6 +998,8 @@ impl PdfCraftApp {
             summary_sort: Default::default(),
             sign_draft: None,
             digital_ids: Vec::new(),
+            timestamp_servers: Vec::new(),
+            pkcs11_module: String::new(),
             sig_expanded: Vec::new(),
             a11y_options: a11y_ui::A11yOptions::default(),
             ocr_draft: ocr_ui::OcrDraft::default(),
@@ -2374,7 +2380,7 @@ impl PdfCraftApp {
             "initials": self.initials,
             "sign_graphic": self.sign_graphic,
             // macOS Keychain and Windows store identities are read from their OS key stores each time.
-            "digital_ids": self.digital_ids.iter().filter(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:")).collect::<Vec<_>>(),
+            "digital_ids": self.digital_ids.iter().filter(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:") && !e.path.starts_with("pkcs11:")).collect::<Vec<_>>(),
             "trusted": trusted,
             "custom_stamps": stamps_ui::encode(&self.custom_stamps),
             "javascript": self.session.javascript(),
@@ -2389,6 +2395,9 @@ impl PdfCraftApp {
         v["redact_prefs"] = self.redact_defaults.to_json();
         // Set outside json! above, which is at serde_json's macro recursion limit.
         v["hide_empty_highlight_hover"] = serde_json::Value::Bool(self.comment_prefs.hide_empty_highlight_hover);
+        v["timestamp_servers"] =
+            serde_json::Value::Array(self.timestamp_servers.iter().map(|s| serde_json::json!({ "name": s.name, "url": s.url })).collect());
+        v["pkcs11_module"] = serde_json::Value::String(self.pkcs11_module.clone());
         v.to_string()
     }
 
@@ -2539,6 +2548,32 @@ impl PdfCraftApp {
         self.sign_graphic = serde_json::from_value(v["sign_graphic"].clone()).unwrap_or_default();
         if let Ok(ids) = serde_json::from_value::<Vec<DigitalIdEntry>>(v["digital_ids"].clone()) {
             self.digital_ids = ids;
+        }
+        if let Some(arr) = v["timestamp_servers"].as_array() {
+            let mut servers = Vec::new();
+            for entry in arr.iter().take(pdfcraft_engine::sign::TimestampServer::MAX_SERVERS) {
+                let name = entry
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(pdfcraft_engine::sign::TimestampServer::MAX_NAME_CHARS)
+                    .collect();
+                let url = entry
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(pdfcraft_engine::sign::TimestampServer::MAX_URL_CHARS)
+                    .collect();
+                // Keep incomplete rows so Preferences can be edited across restarts; signing
+                // validates the URL before any network use.
+                servers.push(pdfcraft_engine::sign::TimestampServer { name, url });
+            }
+            self.timestamp_servers = servers;
+        }
+        if let Some(module) = v["pkcs11_module"].as_str() {
+            self.pkcs11_module = module.chars().take(2000).collect();
         }
         self.custom_stamps = stamps_ui::decode(&v["custom_stamps"]);
         self.custom_actions = actions_ui::decode(&v["actions"]);

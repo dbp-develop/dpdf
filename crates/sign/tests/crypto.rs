@@ -354,6 +354,55 @@ fn opens_wrapped_pkcs12_files_and_still_rejects_broken_ones() {
 }
 
 #[test]
+fn ocsp_request_names_the_certificate() {
+    use pdfcraft_sign::revocation::{CertId, ocsp_request};
+    let id = pkcs12::open(&data("ec-p256.p12"), "test").unwrap();
+    let req = ocsp_request(&id.certificate, &id.certificate, DigestAlg::Sha1);
+    // TBSRequest → requestList → Request → CertID
+    let tbs = der::Tlv::parse_all(&req).unwrap().children().unwrap();
+    let list = tbs[0].children().unwrap()[0].children().unwrap();
+    let cert_id = list[0].children().unwrap()[0].children().unwrap();
+    let built = CertId::build(&id.certificate, &id.certificate, DigestAlg::Sha1);
+    assert_eq!(cert_id[1].value, built.issuer_name_hash.as_slice());
+    assert_eq!(cert_id[2].value, built.issuer_key_hash.as_slice());
+}
+
+#[test]
+fn fetch_evidence_uses_caller_transport_and_refuses_empty_chains() {
+    use pdfcraft_sign::revocation::{FetchTransport, fetch_evidence};
+    use std::sync::Mutex;
+
+    struct Mock {
+        posts: Mutex<Vec<(String, Vec<u8>)>>,
+        response: Vec<u8>,
+    }
+    impl FetchTransport for Mock {
+        fn get(&self, _url: &str) -> Result<Vec<u8>, SignError> {
+            Err(SignError::Network("no CRL in this mock".into()))
+        }
+        fn post(&self, url: &str, _ct: &str, body: &[u8]) -> Result<Vec<u8>, SignError> {
+            self.posts.lock().unwrap().push((url.to_string(), body.to_vec()));
+            Ok(self.response.clone())
+        }
+    }
+
+    let id = pkcs12::open(&data("ec-p256.p12"), "test").unwrap();
+    assert!(fetch_evidence(std::slice::from_ref(&id.certificate), &Mock { posts: Mutex::new(Vec::new()), response: Vec::new() }).is_err());
+
+    // Give the leaf an OCSP URL and a two-cert chain (self-issued is enough for the transport path).
+    let mut leaf = id.certificate.clone();
+    leaf.ocsp_urls = vec!["http://127.0.0.1/ocsp".into()];
+    let (this, next) = (mid_june(), Time { year: 2026, month: 7, day: 15, hour: 12, minute: 0, second: 0 });
+    let response = ocsp(&id, RevocationStatus::Good, this, next);
+    let mock = Mock { posts: Mutex::new(Vec::new()), response: response.clone() };
+    let evidence = fetch_evidence(&[leaf.clone(), id.certificate.clone()], &mock).unwrap();
+    assert_eq!(evidence.ocsps, vec![response]);
+    assert!(!evidence.certs.is_empty());
+    let posts = mock.posts.lock().unwrap();
+    assert_eq!(posts[0].0, "http://127.0.0.1/ocsp");
+}
+
+#[test]
 fn ocsp_responses_verify_and_match_the_certificate() {
     let id = pkcs12::open(&data("ec-p256.p12"), "test").unwrap();
     let (this, next) = (mid_june(), Time { year: 2026, month: 7, day: 15, hour: 12, minute: 0, second: 0 });
