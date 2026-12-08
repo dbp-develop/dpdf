@@ -2081,66 +2081,113 @@ pub(crate) fn structure_tag_to_rewrap(
     Some((opener.clone(), open, close))
 }
 
-/// Resolve a BDC property list the way the content interpreter does: inline dict, named entry in
-/// `/Properties`, or an indirect dictionary. Values are deep-resolved into a stream-safe dict
-/// (content streams must not contain indirect references).
-fn bdc_properties(doc: &Document, properties: Option<&Dict>, operand: Option<&Object>) -> Option<Dict> {
-    let raw = match operand {
+/// Resolve a BDC property list operand to its dictionary (inline, named `/Properties`, or
+/// indirect) without walking nested values.
+fn bdc_raw_dict(doc: &Document, properties: Option<&Dict>, operand: Option<&Object>) -> Option<Dict> {
+    match operand {
         Some(Object::Dict(d)) => Some(d.clone()),
         Some(Object::Name(n)) => properties.and_then(|p| p.get(n)).and_then(|o| doc.dict(o)),
         Some(other) => doc.resolve(other).as_dict().cloned(),
         None => None,
-    }?;
-    Some(stream_safe_dict(doc, &raw))
-}
-
-/// Inline a property dictionary for a content-stream BDC operand: follow nested refs, drop
-/// streams, and bound depth/size so hostile graphs cannot hang the rewrite.
-fn stream_safe_dict(doc: &Document, dict: &Dict) -> Dict {
-    let mut seen = Vec::new();
-    match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut seen) {
-        Object::Dict(d) => d,
-        _ => Dict::new(),
     }
 }
 
-fn stream_safe_object(doc: &Document, o: &Object, depth: u8, seen: &mut Vec<u32>) -> Object {
-    if depth == 0 || seen.len() >= 64 {
-        return Object::Null;
-    }
-    if let Object::Ref(r) = o {
-        if seen.contains(&r.num) {
-            return Object::Null;
+/// Cap on objects visited while inlining a BDC property list. Shared-ref DAGs are memoized, but
+/// a wide unique graph must still stop; exceeding this fails closed.
+const STREAM_SAFE_NODE_BUDGET: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the budget so a modest unique chain proves the cap without building a huge PDF.
+    pub(crate) static STREAM_SAFE_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn stream_safe_budget() -> usize {
+    #[cfg(test)]
+    {
+        if let Some(n) = STREAM_SAFE_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+            return n;
         }
-        seen.push(r.num);
-        let resolved = stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), seen);
-        seen.pop();
-        return resolved;
+    }
+    STREAM_SAFE_NODE_BUDGET
+}
+
+struct StreamSafeWalk {
+    /// Memo of indirect objects already resolved for this walk (persistent across the DAG, not a path stack).
+    memo: HashMap<u32, Object>,
+    nodes: usize,
+    budget: usize,
+}
+
+/// Inline a property dictionary for a content-stream BDC operand: follow nested refs, memoize
+/// shared ones, drop streams, and abort the whole walk when the node budget is exceeded.
+fn stream_safe_dict(doc: &Document, dict: &Dict) -> Option<Dict> {
+    let mut walk = StreamSafeWalk { memo: HashMap::new(), nodes: 0, budget: stream_safe_budget() };
+    match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut walk)? {
+        Object::Dict(d) => Some(d),
+        _ => None,
+    }
+}
+
+fn stream_safe_object(doc: &Document, o: &Object, depth: u8, walk: &mut StreamSafeWalk) -> Option<Object> {
+    if depth == 0 {
+        return Some(Object::Null);
+    }
+    if walk.nodes >= walk.budget {
+        return None;
+    }
+    walk.nodes = walk.nodes.saturating_add(1);
+    if let Object::Ref(r) = o {
+        if let Some(cached) = walk.memo.get(&r.num) {
+            return Some(cached.clone());
+        }
+        // Cycle guard before recursing; replaced with the real value on the way back.
+        walk.memo.insert(r.num, Object::Null);
+        let resolved = stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), walk)?;
+        walk.memo.insert(r.num, resolved.clone());
+        return Some(resolved);
     }
     match o {
         Object::Dict(d) => {
             let mut out = Dict::new();
             for (k, v) in d.iter().take(256) {
-                out.set(k.to_vec(), stream_safe_object(doc, v, depth.saturating_sub(1), seen));
+                out.set(k.to_vec(), stream_safe_object(doc, v, depth.saturating_sub(1), walk)?);
             }
-            Object::Dict(out)
+            Some(Object::Dict(out))
         }
-        Object::Array(a) => Object::Array(a.iter().take(256).map(|v| stream_safe_object(doc, v, depth.saturating_sub(1), seen)).collect()),
+        Object::Array(a) => {
+            let mut out = Vec::new();
+            for v in a.iter().take(256) {
+                out.push(stream_safe_object(doc, v, depth.saturating_sub(1), walk)?);
+            }
+            Some(Object::Array(out))
+        }
         // Streams are not legal inside a content-stream property list.
-        Object::Stream(_) => Object::Null,
-        other => other.clone(),
+        Object::Stream(_) => Some(Object::Null),
+        other => Some(other.clone()),
     }
+}
+
+/// Direct scalar `/MCID` only — used when a nested property graph exceeds the stream-safe budget.
+fn minimal_structure_props(raw: &Dict) -> Dict {
+    let mut out = Dict::new();
+    if let Some(mcid @ (Object::Int(_) | Object::Real(_))) = raw.get(b"MCID") {
+        out.set(b"MCID".to_vec(), mcid.clone());
+    }
+    out
 }
 
 /// Wrap rewritten paragraph operators in `tag` … `EMC`. Caps ActualText length like the reader.
 /// Named or indirect property lists that carry `/ActualText` are inlined with the new wording so
 /// assistive technology does not keep announcing the old text. Nested refs in that list are
-/// resolved first so the content stream stays valid.
+/// resolved first so the content stream stays valid; a hostile nested DAG fails closed to
+/// `/MCID` + refreshed `/ActualText` only.
 pub(crate) fn wrap_with_structure_tag(doc: &Document, properties: Option<&Dict>, block_ops: &mut Vec<Op>, mut tag: Op, actual_text: Option<&str>) {
     if let Some(text) = actual_text.filter(|t| t.len() <= 4_000_000)
-        && let Some(mut props) = bdc_properties(doc, properties, tag.operands.get(1))
-        && props.get(b"ActualText").is_some()
+        && let Some(raw) = bdc_raw_dict(doc, properties, tag.operands.get(1))
+        && raw.get(b"ActualText").is_some()
     {
+        let mut props = stream_safe_dict(doc, &raw).unwrap_or_else(|| minimal_structure_props(&raw));
         props.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
         if let Some(slot) = tag.operands.get_mut(1) {
             *slot = Object::Dict(props);

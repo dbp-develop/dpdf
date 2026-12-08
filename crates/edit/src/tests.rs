@@ -5413,6 +5413,64 @@ fn empty_show_ops_do_not_block_structure_tag_rewrap() {
     assert!(joined.contains("/MCID 0"), "{joined}");
 }
 
+/// A unique nested property chain past the node budget must fail closed (minimal MCID +
+/// refreshed ActualText), not walk without a cap. Shared-ref memo alone is not enough.
+#[test]
+fn stream_safe_dict_enforces_total_node_budget() {
+    // Root → Bomb → 20 unique dicts ending in /Marker. Budget 8 aborts before Marker.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 8 0 R >>".into(),
+    ];
+    let chain = 20usize;
+    for i in 0..chain {
+        let num = 8 + i;
+        if i + 1 < chain {
+            objs.push(format!("<< /N {} /X {} 0 R >>", i, num + 1));
+        } else {
+            objs.push(format!("<< /N {i} /Marker (deep-marker) >>"));
+        }
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(8)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited budget"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited budget", "{joined}");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    // Without the budget the walk would inline /Marker; fail-closed keeps it out of the stream.
+    assert!(!joined.contains("deep-marker"), "budget must abort before Marker: {joined}");
+    assert!(!joined.contains("/Bomb"), "hostile nest must not be inlined: {joined}");
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("expected inline dict, got {other:?}: {joined}"),
+    };
+    assert!(props.get(b"MCID").is_some(), "{joined}");
+    assert!(matches!(props.get(b"ActualText"), Some(Object::String(s)) if s.to_text().contains("Edited budget")), "{joined}");
+}
+
 /// Inlining a named property list must deep-resolve nested refs (`/Alt`, …). Leaving `n 0 R`
 /// inside a content-stream BDC operand is invalid PDF.
 #[test]
