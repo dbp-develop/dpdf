@@ -485,8 +485,11 @@ impl Automation {
             .opt_int("max_depth")?
             .map(|d| usize::try_from(d).map_err(|_| ToolError::InvalidArgs("max_depth must be 0 or more".into())))
             .transpose()?;
-        let matching: Vec<_> = self
-            .doc(a)?
+        let doc = self.doc(a)?;
+        // Table 22 bits 5 and 10: listing stays (object graph / structure), but title /
+        // ActualText / Alt are assistive extraction — withhold them when both bits are clear.
+        let withhold_text = !doc.allows_accessibility_extraction();
+        let matching: Vec<_> = doc
             .tags()
             .into_iter()
             .filter(|t| types.as_ref().is_none_or(|ty| ty.contains(&t.kind.as_str())))
@@ -503,7 +506,9 @@ impl Automation {
                 json!({
                     "object": t.object.num, "generation": t.object.generation, "type": t.kind,
                     "parent": t.parent.map(|p| json!({ "object": p.num, "generation": p.generation })), "depth": t.depth,
-                    "title": t.title, "actual_text": t.actual_text, "alternate_text": t.alt,
+                    "title": if withhold_text { None } else { t.title },
+                    "actual_text": if withhold_text { None } else { t.actual_text },
+                    "alternate_text": if withhold_text { None } else { t.alt },
                     "language": t.language, "page": t.page.map(|p| p + 1),
                 })
             })

@@ -1992,16 +1992,37 @@ fn accessibility_tag_content_honours_bit_10() {
     let content = ok(&mut b, "accessibility_tag_content", json!({ "doc": on, "object": object, "generation": generation }));
     assert!(content["count"].as_u64().unwrap() >= 1);
     assert!(content["content"][0]["text"].as_str().is_some_and(|t| t.contains("Page")), "{content}");
-    // Both bits clear: refuse.
+    // Both bits clear: refuse tag content, and withhold listing text fields.
     let mut c = auto(&dir);
     let locked = ok(&mut c, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
     ok(&mut c, "accessibility_autotag_apply", json!({ "doc": locked }));
+    let (object, generation) = paragraph(&mut c, locked);
+    ok(
+        &mut c,
+        "accessibility_set_tag_property",
+        json!({ "doc": locked, "object": object, "generation": generation, "property": "actual_text", "value": "SECRETTAGTEXT" }),
+    );
+    ok(
+        &mut c,
+        "accessibility_set_tag_property",
+        json!({ "doc": locked, "object": object, "generation": generation, "property": "title", "value": "SECRETTITLE" }),
+    );
+    ok(
+        &mut c,
+        "accessibility_set_tag_property",
+        json!({ "doc": locked, "object": object, "generation": generation, "property": "alternate_text", "value": "SECRETALT" }),
+    );
     ok(&mut c, "doc_protect", json!({ "doc": locked, "permissions_password": "boss", "copy": false, "accessibility": false, "changes": "none" }));
     ok(&mut c, "doc_save", json!({ "doc": locked, "path": "a11y-off.pdf" }));
     let mut d = auto(&dir);
     let off = ok(&mut d, "doc_open", json!({ "path": "a11y-off.pdf" }))["doc"].as_u64().unwrap();
-    // Tag listing itself stays; only extracting tag text is gated.
+    // Tag listing stays for structure navigation; text fields are withheld like tag_content.
     let (object, generation) = paragraph(&mut d, off);
+    let listed = ok(&mut d, "accessibility_tags", json!({ "doc": off }));
+    let tag = listed["tags"].as_array().unwrap().iter().find(|t| t["object"].as_u64() == Some(object)).expect("paragraph still listed");
+    assert!(tag["actual_text"].is_null(), "actual_text must be withheld: {tag}");
+    assert!(tag["title"].is_null(), "title must be withheld: {tag}");
+    assert!(tag["alternate_text"].is_null(), "alternate_text must be withheld: {tag}");
     match d.call("accessibility_tag_content", &json!({ "doc": off, "object": object, "generation": generation })) {
         Err(ToolError::Failed(m)) => assert!(m.contains("don't allow extracting text for accessibility"), "{m}"),
         other => panic!("tag content is refused when bits 5 and 10 are clear: {other:?}"),

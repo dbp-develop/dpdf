@@ -326,6 +326,112 @@ fn shadings_under_a_mark_are_removed_not_only_clipped() {
     assert!(res.get(b"Shading").is_none_or(|s| saved.resolve(s).as_dict().is_none_or(|d| d.is_empty())));
 }
 
+/// Direct (non-indirect) PatternType 2 dictionaries must be doomed; leaving them linked keeps
+/// function samples after a full save even though verify used to miss them.
+#[test]
+fn direct_pattern_type_2_under_a_mark_does_not_survive() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETDIRPAT!!");
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn 0 0 300 300 re f",
+        "/Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 7 0 R >> >> >>",
+        vec![func],
+    );
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1, "verify must count direct PatternType 2");
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETDIRPAT!!".len()).any(|w| w == b"SECRETDIRPAT!!"), "direct PatternType 2 samples survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let resources = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(resources.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| d.is_empty())));
+}
+
+/// Direct `/Shading` dictionaries stay linked if only the `sh` operator is dropped.
+#[test]
+fn direct_shading_under_a_mark_does_not_survive() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETDIRSH!!!");
+    let mut doc =
+        one_page(b"/Sh1 sh", "/Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function 7 0 R >> >>", vec![func]);
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1);
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETDIRSH!!!".len()).any(|w| w == b"SECRETDIRSH!!!"), "direct shading samples survived");
+}
+
+/// Doomed PatternType 2 must leave `/Pattern` even when `scn` remains in the stream.
+#[test]
+fn doomed_pattern_type_2_is_unlinked_despite_lingering_scn() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETTYPE2PAT");
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn 0 0 300 300 re f",
+        "/Pattern << /P1 7 0 R >>",
+        vec![b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 8 0 R >> >>".to_vec(), func],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    // Content may still name /P1 via scn; the resource entry must still be gone.
+    assert!(content(&doc, 0).contains("scn") || !content(&doc, 0).contains("/P1"), "fixture still selects the pattern or dropped it");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETTYPE2PAT".len()).any(|w| w == b"SECRETTYPE2PAT"), "doomed PatternType 2 stayed linked");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))));
+}
+
+/// A shading painted only inside a form XObject must be unlinked from that form's `/Resources`.
+#[test]
+fn form_shading_under_a_mark_does_not_survive_in_form_resources() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETFORMSHAD");
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Shading << /Sh1 8 0 R >> >>", b"/Sh1 sh");
+    let mut doc = one_page(
+        b"/Fm1 Do",
+        "/XObject << /Fm1 7 0 R >>",
+        vec![form, b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function 9 0 R >>".to_vec(), func],
+    );
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1);
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETFORMSHAD".len()).any(|w| w == b"SECRETFORMSHAD"), "form shading samples survived");
+}
+
+/// Verify must count image XObjects inside a tiling pattern even when the cell CTM misses the mark.
+#[test]
+fn verify_counts_image_xobjects_inside_tiling_patterns() {
+    let img = stream("/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", [9, 9, 9, 9]);
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 50 50] /XStep 50 /YStep 50 /Resources << /XObject << /Im1 8 0 R >> >>",
+        b"q 50 0 0 50 0 0 cm /Im1 Do Q",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn 0 0 300 300 re f", "/Pattern << /P1 7 0 R >>", vec![pattern, img]);
+    // Mark only the opposite corner: the fill still hits, but the cell-local image bbox does not.
+    assert!(under(&mut doc, 0, &[[200.0, 200.0, 300.0, 300.0]]) >= 1, "verify must see the pattern-cell image");
+}
+
+/// Dropping `sh` must prune `/Shading`, not an `/XObject` that happens to share the name.
+#[test]
+fn shading_drop_does_not_prune_xobject_with_same_name() {
+    let img = stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", [1, 2]);
+    let mut doc = one_page(
+        b"/Sh1 sh q 10 0 0 10 250 250 cm /Sh1 Do Q",
+        "/Shading << /Sh1 7 0 R >> /XObject << /Sh1 8 0 R >>",
+        vec![
+            b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 100] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 1 1] /N 1 >> >>".to_vec(),
+            img,
+        ],
+    );
+    mark(&mut doc, 0, &[[0.0, 0.0, 150.0, 150.0]], "");
+    apply(&mut doc, None).unwrap();
+    let page = pdfcraft_model::pages(&doc).swap_remove(0);
+    let res = doc.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let xo = doc.resolve(res.get(b"XObject").expect("XObject dict kept")).as_dict().cloned().unwrap();
+    assert!(xo.contains(b"Sh1"), "shared-name XObject must not be pruned as a shading");
+    assert!(res.get(b"Shading").is_none_or(|s| doc.resolve(s).as_dict().is_none_or(|d| !d.contains(b"Sh1"))));
+}
+
 /// Verify mode counts image XObjects under a mark (not only inline images).
 #[test]
 fn verify_counts_image_xobjects_under_a_mark() {

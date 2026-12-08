@@ -397,7 +397,13 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
             new_list[i] = Object::Ref(doc.add(Object::Stream(Stream::flate(dict, &bytes))));
             changed = true;
         }
-        if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() || !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
+        if changed
+            || !out.xobjects.is_empty()
+            || !out.replaced.is_empty()
+            || !out.patterns.is_empty()
+            || !out.replaced_patterns.is_empty()
+            || !out.replaced_shadings.is_empty()
+        {
             let mut res = resources.clone();
             let page_content: Vec<Vec<u8>> = new_list
                 .iter()
@@ -418,24 +424,21 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
             }
             if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
                 let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
-                for n in &out.replaced_patterns {
-                    let still = page_content.iter().any(|c| {
-                        pdfcraft_content::parse(c)
-                            .ops
-                            .iter()
-                            .any(|op| matches!(op.op.as_slice(), b"scn" | b"SCN") && op.operands.iter().any(|o| o.as_name() == Some(n.as_slice())))
-                    });
-                    if !still && !out.patterns.iter().any(|(name, _)| name == n) {
-                        pat.remove(n);
-                    }
-                }
-                for (n, r) in &out.patterns {
-                    pat.set(n.clone(), Object::Ref(*r));
-                }
+                // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
+                interp::install_patterns(&mut pat, &out.patterns, &out.replaced_patterns);
                 if pat.is_empty() {
                     res.remove(b"Pattern");
                 } else {
                     res.set(b"Pattern".to_vec(), Object::Dict(pat));
+                }
+            }
+            if !out.replaced_shadings.is_empty() {
+                let mut sh = res.get(b"Shading").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                interp::install_shadings(&mut sh, &out.replaced_shadings);
+                if sh.is_empty() {
+                    res.remove(b"Shading");
+                } else {
+                    res.set(b"Shading".to_vec(), Object::Dict(sh));
                 }
             }
             let (_, cleaned_data) = page_streams(

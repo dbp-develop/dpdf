@@ -75,8 +75,13 @@ pub(crate) struct Output {
     /// can unlink the original from the resource dictionary (a full save keeps whatever is still
     /// referenced, which would otherwise retain the removed image or form bytes).
     pub replaced: Vec<Vec<u8>>,
-    /// Pattern names cleared or replaced (for pruning unused entries).
+    /// Pattern names cleared or replaced (for pruning unused entries). Names with no matching
+    /// entry in [`Self::patterns`] were doomed (Type 2 / unreadable / depth-capped) and must be
+    /// removed even when `scn`/`SCN` still names them.
     pub replaced_patterns: Vec<Vec<u8>>,
+    /// Shading resource names this scope dropped (`sh` under a mark). Pruned from `/Shading`,
+    /// never from `/XObject` (a shared name must not delete an unrelated image or form).
+    pub replaced_shadings: Vec<Vec<u8>>,
     /// The original objects behind `replaced`, nested scopes included. Other resource
     /// dictionaries may name them too (an inherited or shared /Resources, or the caller's when a
     /// form has none of its own): [`unlink_doomed`] removes those entries.
@@ -350,30 +355,24 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
         if pruned {
             res.set(b"XObject".to_vec(), Object::Dict(xo));
         }
-        // Patterns and shadings under a mark are doomed: drop resource entries no surviving page
-        // content still names (fail closed when use cannot be told from a short scan).
-        for n in pattern_names {
-            let used = contents.iter().any(|c| c.iter().any(|s| pattern_name_used(s, &n)));
-            if !used {
-                pattern_dict.remove(&n);
-                pruned = true;
-            }
+        // Doomed patterns/shadings under a mark must drop even when `scn`/`sh` still names them:
+        // leaving the entry keeps samples reachable after a full save. Always unlink.
+        for n in &pattern_names {
+            pattern_dict.remove(n);
+            pruned = true;
         }
-        if !pattern_dict.is_empty() || res.get(b"Pattern").is_some() {
+        if !pattern_names.is_empty() || res.get(b"Pattern").is_some() {
             if pattern_dict.is_empty() {
                 res.remove(b"Pattern");
             } else {
                 res.set(b"Pattern".to_vec(), Object::Dict(pattern_dict));
             }
         }
-        for n in shading_names {
-            let used = contents.iter().any(|c| c.iter().any(|s| shading_name_used(s, &n)));
-            if !used {
-                shading_dict.remove(&n);
-                pruned = true;
-            }
+        for n in &shading_names {
+            shading_dict.remove(n);
+            pruned = true;
         }
-        if !shading_dict.is_empty() || res.get(b"Shading").is_some() {
+        if !shading_names.is_empty() || res.get(b"Shading").is_some() {
             if shading_dict.is_empty() {
                 res.remove(b"Shading");
             } else {
@@ -385,9 +384,10 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
             doc.update_dict(node, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
         }
     }
-    // A surviving form can own the same old resource dictionary as a rewritten page. Its
-    // unused descriptions remain reachable too, even after every page holder is cleaned.
-    unlink_form_properties(doc, &holder_nodes, retired_properties)?;
+    // Form XObjects and tiling-pattern resource dictionaries also name doomed paint: walk them
+    // too, or a full save keeps shading/pattern samples reachable through those dicts alone.
+    // Retired properties on forms are cleared in the same walk.
+    unlink_nested_resources(doc, &holder_nodes, &doomed, retired_properties)?;
     Ok(())
 }
 
@@ -424,8 +424,11 @@ fn prune_retired_properties(doc: &Document, res: &mut Dict, names: &[Vec<u8>], c
     Ok(pruned)
 }
 
-fn unlink_form_properties(doc: &mut Document, holders: &[ObjRef], retired: &[Object]) -> Result<(), CosError> {
-    if retired.is_empty() {
+/// Walk Form XObject and tiling-pattern `/Resources`, unlinking doomed XObject/Pattern/Shading
+/// entries and retired properties. Resource-less forms inherit their caller's dict (already
+/// handled by the page-tree pass); forms/patterns with their own dicts are updated here.
+fn unlink_nested_resources(doc: &mut Document, holders: &[ObjRef], doomed: &HashSet<ObjRef>, retired: &[Object]) -> Result<(), CosError> {
+    if doomed.is_empty() && retired.is_empty() {
         return Ok(());
     }
     let mut pending: Vec<Dict> = holders
@@ -434,29 +437,77 @@ fn unlink_form_properties(doc: &mut Document, holders: &[ObjRef], retired: &[Obj
         .collect();
     let mut seen = HashSet::new();
     while let Some(resources) = pending.pop() {
-        for (_, value) in res_dict(doc, &resources, b"XObject").iter() {
-            let Some(reference) = value.as_ref() else { continue };
-            if !seen.insert(reference) {
-                continue;
+        for key in [b"XObject".as_slice(), b"Pattern"] {
+            for (_, value) in res_dict(doc, &resources, key).iter() {
+                let Some(reference) = value.as_ref() else { continue };
+                if !seen.insert(reference) {
+                    continue;
+                }
+                if seen.len() > 1_000_000 {
+                    return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect nested paint resources".into() });
+                }
+                let object = doc.get(reference);
+                let Object::Stream(stream) = &*object else { continue };
+                let is_form = key == b"XObject" && stream.dict.name(b"Subtype") == Some(b"Form");
+                let is_tiling = key == b"Pattern" && stream.dict.int(b"PatternType").unwrap_or(0) == 1;
+                if !is_form && !is_tiling {
+                    continue;
+                }
+                let Some(mut res) = stream.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) else {
+                    continue;
+                };
+                let property_names: Vec<Vec<u8>> =
+                    res_dict(doc, &res, b"Properties").iter().filter(|(_, value)| retired.contains(value)).map(|(name, _)| name.to_vec()).collect();
+                let content = match stream.decoded() {
+                    Ok(d) => vec![d],
+                    Err(error) => {
+                        // Doomed paint can still be unlinked without reading the stream. Retired
+                        // properties need a usage scan: fail closed when the form will not decode.
+                        if !property_names.is_empty() {
+                            return Err(error);
+                        }
+                        let pruned = prune_doomed_entries(doc, &mut res, doomed);
+                        if pruned {
+                            doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
+                        }
+                        pending.push(res);
+                        continue;
+                    }
+                };
+                let mut pruned = prune_doomed_entries(doc, &mut res, doomed);
+                if !property_names.is_empty() {
+                    pruned |= prune_retired_properties(doc, &mut res, &property_names, std::slice::from_ref(&content))?;
+                }
+                if pruned {
+                    doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
+                }
+                pending.push(res);
             }
-            if seen.len() > 1_000_000 {
-                return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared form resources".into() });
-            }
-            let object = doc.get(reference);
-            let Object::Stream(form) = &*object else { continue };
-            if form.dict.name(b"Subtype") != Some(b"Form") {
-                continue;
-            }
-            let Some(mut res) = form.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) else { continue };
-            let names: Vec<Vec<u8>> =
-                res_dict(doc, &res, b"Properties").iter().filter(|(_, value)| retired.contains(value)).map(|(name, _)| name.to_vec()).collect();
-            if !names.is_empty() && prune_retired_properties(doc, &mut res, &names, &[vec![form.decoded()?]])? {
-                doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
-            }
-            pending.push(res);
         }
     }
     Ok(())
+}
+
+/// Drop `/XObject`, `/Pattern`, and `/Shading` entries whose value is a doomed indirect ref.
+fn prune_doomed_entries(doc: &Document, res: &mut Dict, doomed: &HashSet<ObjRef>) -> bool {
+    let mut pruned = false;
+    for key in [b"XObject".as_slice(), b"Pattern", b"Shading"] {
+        let mut dict = res_dict(doc, res, key);
+        let names: Vec<Vec<u8>> = dict.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
+        if names.is_empty() {
+            continue;
+        }
+        for n in names {
+            dict.remove(&n);
+            pruned = true;
+        }
+        if dict.is_empty() {
+            res.remove(key);
+        } else {
+            res.set(key.to_vec(), Object::Dict(dict));
+        }
+    }
+    pruned
 }
 
 /// The clip that hides everything inside each region: one even-odd clip per region (a big
@@ -837,7 +888,8 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                 b"sh" => {
                     // A shading under a mark keeps its samples if only clipped; drop the paint
                     // and unlink the shading so a reader that ignores clips cannot recover them.
-                    let hits = !scope.rects.is_empty() && scope.hits([-1e6, -1e6, 1e6, 1e6]);
+                    // Direct (non-indirect) /Shading dictionaries are removed by name the same way.
+                    let hits = scope.everywhere() || (!scope.rects.is_empty() && scope.hits([-1e6, -1e6, 1e6, 1e6]));
                     if hits {
                         if scope.mode == Mode::Verify {
                             out.residue += 1;
@@ -845,11 +897,11 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                             continue;
                         }
                         if let Some(name) = op.name(0).map(|n| n.to_vec())
-                            && let Some(r) = shadings.get(&name).and_then(Object::as_ref)
+                            && let Some(entry) = shadings.get(&name).cloned()
                         {
-                            out.doomed.push(r);
+                            doom_paint_value(doc, &entry, &mut out.doomed);
                             shadings.remove(&name);
-                            out.replaced.push(name);
+                            out.replaced_shadings.push(name);
                         }
                         changed = true;
                         continue;
@@ -1067,11 +1119,16 @@ fn xobject(
             if !scope.hits(b) {
                 return None;
             }
+            // Tiling-pattern rewrite sets `cover_all`: every sample in the cell is under a mark
+            // even when the cell's CTM does not overlap `scope.rects`. Pass a covering rect so
+            // verify/clear see the same fail-closed geometry as `hits` / `covered`.
+            let cover = [[-1.0e6, -1.0e6, 1.0e6, 1.0e6]];
+            let clear_rects: &[[f64; 4]] = if scope.cover_all { &cover } else { scope.rects };
             if scope.mode == Mode::Verify {
                 // Cleared copies still paint under the mark with blank pixels — those are fine.
                 // Residue is only uncleared samples (or an undecodable image that should have been
                 // removed): the same clear path apply uses.
-                match image::clear(doc, s, &gs.ctm, scope.rects) {
+                match image::clear(doc, s, &gs.ctm, clear_rects) {
                     Ok(None) => return None,
                     Ok(Some(_)) | Err(()) => {
                         out.residue += 1;
@@ -1085,7 +1142,7 @@ fn xobject(
                 out.doomed.push(r);
                 return Some(None);
             }
-            match image::clear(doc, s, &gs.ctm, scope.rects) {
+            match image::clear(doc, s, &gs.ctm, clear_rects) {
                 Ok(None) => None,
                 Ok(Some(new)) => {
                     let nr = doc.add(Object::Stream(new));
@@ -1159,6 +1216,7 @@ fn xobject(
                 && inner.replaced.is_empty()
                 && inner.patterns.is_empty()
                 && inner.replaced_patterns.is_empty()
+                && inner.replaced_shadings.is_empty()
             {
                 return None;
             }
@@ -1179,16 +1237,22 @@ fn xobject(
             }
             if !inner.patterns.is_empty() || !inner.replaced_patterns.is_empty() {
                 let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
-                for name in &inner.replaced_patterns {
-                    // Keep names that the cleaned content still paints with; drop the rest.
-                    if new_data.as_ref().is_none_or(|d| !pattern_name_used(d, name)) {
-                        pat.remove(name);
-                    }
+                // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
+                install_patterns(&mut pat, &inner.patterns, &inner.replaced_patterns);
+                if pat.is_empty() {
+                    cleaned_res.remove(b"Pattern");
+                } else {
+                    cleaned_res.set(b"Pattern".to_vec(), Object::Dict(pat));
                 }
-                for (name, reference) in &inner.patterns {
-                    pat.set(name.clone(), Object::Ref(*reference));
+            }
+            if !inner.replaced_shadings.is_empty() {
+                let mut sh = res_dict(doc, &cleaned_res, b"Shading");
+                install_shadings(&mut sh, &inner.replaced_shadings);
+                if sh.is_empty() {
+                    cleaned_res.remove(b"Shading");
+                } else {
+                    cleaned_res.set(b"Shading".to_vec(), Object::Dict(sh));
                 }
-                cleaned_res.set(b"Pattern".to_vec(), Object::Dict(pat));
             }
             if let Some(data) = &new_data {
                 let content = std::slice::from_ref(data);
@@ -1226,17 +1290,74 @@ fn xobject(
     }
 }
 
-/// Whether `content` still names pattern resource `name` (`scn` / `SCN`).
-fn pattern_name_used(content: &[u8], name: &[u8]) -> bool {
-    pdfcraft_content::parse(content)
-        .ops
-        .iter()
-        .any(|op| matches!(op.op.as_slice(), b"scn" | b"SCN") && op.operands.iter().any(|o| o.as_name() == Some(name)))
+/// Install cleaned pattern replacements and drop doomed names (even when `scn` still mentions them).
+pub(crate) fn install_patterns(pat: &mut Dict, patterns: &[(Vec<u8>, ObjRef)], replaced: &[Vec<u8>]) {
+    for n in replaced {
+        if !patterns.iter().any(|(name, _)| name == n) {
+            pat.remove(n);
+        }
+    }
+    for (n, r) in patterns {
+        pat.set(n.clone(), Object::Ref(*r));
+    }
 }
 
-/// Whether `content` still paints shading `name` (`sh`).
-fn shading_name_used(content: &[u8], name: &[u8]) -> bool {
-    pdfcraft_content::parse(content).ops.iter().any(|op| op.is("sh") && op.name(0) == Some(name))
+/// Drop shading names removed under a mark.
+pub(crate) fn install_shadings(sh: &mut Dict, replaced: &[Vec<u8>]) {
+    for n in replaced {
+        sh.remove(n);
+    }
+}
+
+/// Doom an indirect paint resource and any nested `/Function` refs (sampled Type 0 data).
+fn doom_paint_value(doc: &Document, value: &Object, doomed: &mut Vec<ObjRef>) {
+    match value {
+        Object::Ref(r) => {
+            doomed.push(*r);
+            match &*doc.get(*r) {
+                Object::Dict(d) => doom_functions_in(doc, d, doomed),
+                Object::Stream(s) => doom_functions_in(doc, &s.dict, doomed),
+                _ => {}
+            }
+        }
+        Object::Dict(d) => doom_functions_in(doc, d, doomed),
+        Object::Stream(s) => doom_functions_in(doc, &s.dict, doomed),
+        _ => {}
+    }
+}
+
+/// Nested `/Shading` on a PatternType 2 may be an indirect dict; doom it and its Function too.
+fn doom_functions_in(doc: &Document, dict: &Dict, doomed: &mut Vec<ObjRef>) {
+    if let Some(shading) = dict.get(b"Shading") {
+        match shading {
+            Object::Ref(r) => {
+                doomed.push(*r);
+                match &*doc.get(*r) {
+                    Object::Dict(d) => push_function_refs(d.get(b"Function"), doomed),
+                    Object::Stream(s) => push_function_refs(s.dict.get(b"Function"), doomed),
+                    _ => {}
+                }
+            }
+            Object::Dict(d) => push_function_refs(d.get(b"Function"), doomed),
+            Object::Stream(s) => push_function_refs(s.dict.get(b"Function"), doomed),
+            _ => {}
+        }
+    }
+    push_function_refs(dict.get(b"Function"), doomed);
+}
+
+fn push_function_refs(function: Option<&Object>, doomed: &mut Vec<ObjRef>) {
+    match function {
+        Some(Object::Ref(r)) => doomed.push(*r),
+        Some(Object::Array(a)) => {
+            for item in a {
+                if let Some(r) = item.as_ref() {
+                    doomed.push(r);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Is this colour-space operator selecting `/Pattern` (directly or through a ColorSpace resource)?
@@ -1254,61 +1375,68 @@ fn is_pattern_color_space(doc: &Document, op: &Op, color_spaces: &Dict) -> bool 
 
 /// Rewrite (or verify) a tiling pattern painted under a mark. Fail-closed: the whole pattern
 /// cell is treated as under the mark so tiled secrets cannot survive in any cell that paints
-/// into a redaction region. PatternType 2 (shading patterns) and unreadable streams are doomed.
+/// into a redaction region. PatternType 2 (shading patterns), direct dictionaries, and
+/// unreadable streams are doomed (or counted in verify).
 fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &Gs, resources: &Dict, patterns: &mut Dict, out: &mut Output) {
     if out.replaced_patterns.iter().any(|n| n == name) || out.patterns.iter().any(|(n, _)| n == name) {
         return;
     }
-    let Some(r) = patterns.get(name).and_then(Object::as_ref) else { return };
-    let obj = doc.get(r);
-    let Object::Stream(s) = &*obj else {
-        // Dictionary-only PatternType 2 (shading pattern): drop it.
-        if scope.mode == Mode::Verify {
-            out.residue += 1;
-        } else {
-            out.doomed.push(r);
-            out.replaced_patterns.push(name.to_vec());
-            patterns.remove(name);
-        }
-        return;
-    };
-    let pattern_type = s.dict.int(b"PatternType").unwrap_or(0);
-    if pattern_type != 1 {
-        if scope.mode == Mode::Verify {
-            out.residue += 1;
-        } else {
-            out.doomed.push(r);
-            out.replaced_patterns.push(name.to_vec());
-            patterns.remove(name);
-        }
-        return;
-    }
-    if scope.depth >= MAX_DEPTH {
-        if scope.mode == Mode::Verify {
-            out.residue += 1;
-        } else {
-            out.doomed.push(r);
-            out.replaced_patterns.push(name.to_vec());
-            patterns.remove(name);
-        }
-        return;
-    }
-    let data = match s.decoded() {
-        Ok(d) => d,
-        Err(_) => {
-            if scope.mode == Mode::Verify {
-                out.residue += 1;
-            } else {
-                out.doomed.push(r);
-                out.replaced_patterns.push(name.to_vec());
-                patterns.remove(name);
+    let Some(entry) = patterns.get(name).cloned() else { return };
+
+    // Direct PatternType 2 dict / non-stream: doom nested functions and drop the entry.
+    let (original_ref, stream_dict, data) = match &entry {
+        Object::Ref(r) => {
+            let obj = doc.get(*r);
+            match &*obj {
+                Object::Stream(s) => {
+                    let pattern_type = s.dict.int(b"PatternType").unwrap_or(0);
+                    if pattern_type != 1 {
+                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                        return;
+                    }
+                    if scope.depth >= MAX_DEPTH {
+                        doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                        return;
+                    }
+                    match s.decoded() {
+                        Ok(d) => (Some(*r), s.dict.clone(), d),
+                        Err(_) => {
+                            doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                            return;
+                        }
+                    }
+                }
+                Object::Dict(_) => {
+                    doom_pattern_entry(doc, scope, name, patterns, out, Some(*r), &entry);
+                    return;
+                }
+                _ => return,
             }
+        }
+        Object::Stream(s) => {
+            let pattern_type = s.dict.int(b"PatternType").unwrap_or(0);
+            if pattern_type != 1 || scope.depth >= MAX_DEPTH {
+                doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
+                return;
+            }
+            match s.decoded() {
+                Ok(d) => (None, s.dict.clone(), d),
+                Err(_) => {
+                    doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
+                    return;
+                }
+            }
+        }
+        Object::Dict(_) => {
+            doom_pattern_entry(doc, scope, name, patterns, out, None, &entry);
             return;
         }
+        _ => return,
     };
-    let m = s.dict.get(b"Matrix").and_then(|m| Matrix::from_operands(doc.resolve(m).as_array()?)).unwrap_or_default();
+
+    let m = stream_dict.get(b"Matrix").and_then(|m| Matrix::from_operands(doc.resolve(m).as_array()?)).unwrap_or_default();
     let pctm = m.then(&gs.ctm);
-    let own = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned());
+    let own = stream_dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned());
     let res = own.clone().unwrap_or_else(|| resources.clone());
     let saved_fonts = std::mem::take(&mut scope.fonts);
     let was_cover = scope.cover_all;
@@ -1329,7 +1457,7 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
         return;
     }
     let new_data = inner.streams.into_iter().next().flatten().unwrap_or_default();
-    let mut dict = s.dict.clone();
+    let mut dict = stream_dict;
     dict.remove(b"Length");
     let mut cleaned_res = res.clone();
     if !inner.xobjects.is_empty() || !inner.replaced.is_empty() {
@@ -1342,15 +1470,21 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
     }
     if !inner.patterns.is_empty() || !inner.replaced_patterns.is_empty() {
         let mut pat = res_dict(doc, &cleaned_res, b"Pattern");
-        for n in &inner.replaced_patterns {
-            if !pattern_name_used(&new_data, n) {
-                pat.remove(n);
-            }
+        install_patterns(&mut pat, &inner.patterns, &inner.replaced_patterns);
+        if pat.is_empty() {
+            cleaned_res.remove(b"Pattern");
+        } else {
+            cleaned_res.set(b"Pattern".to_vec(), Object::Dict(pat));
         }
-        for (n, reference) in &inner.patterns {
-            pat.set(n.clone(), Object::Ref(*reference));
+    }
+    if !inner.replaced_shadings.is_empty() {
+        let mut sh = res_dict(doc, &cleaned_res, b"Shading");
+        install_shadings(&mut sh, &inner.replaced_shadings);
+        if sh.is_empty() {
+            cleaned_res.remove(b"Shading");
+        } else {
+            cleaned_res.set(b"Shading".to_vec(), Object::Dict(sh));
         }
-        cleaned_res.set(b"Pattern".to_vec(), Object::Dict(pat));
     }
     if cleaned_res != res {
         dict.set(b"Resources".to_vec(), Object::Dict(cleaned_res));
@@ -1359,8 +1493,33 @@ fn rewrite_pattern(doc: &mut Document, scope: &mut Scope<'_>, name: &[u8], gs: &
     patterns.set(name.to_vec(), Object::Ref(nr));
     out.patterns.push((name.to_vec(), nr));
     out.replaced_patterns.push(name.to_vec());
-    out.doomed.push(r);
+    if let Some(r) = original_ref {
+        out.doomed.push(r);
+    }
     scope.report.forms_rewritten = scope.report.forms_rewritten.saturating_add(1);
+}
+
+fn doom_pattern_entry(
+    doc: &Document,
+    scope: &mut Scope<'_>,
+    name: &[u8],
+    patterns: &mut Dict,
+    out: &mut Output,
+    original_ref: Option<ObjRef>,
+    entry: &Object,
+) {
+    if scope.mode == Mode::Verify {
+        out.residue += 1;
+        return;
+    }
+    doom_paint_value(doc, entry, &mut out.doomed);
+    if let Some(r) = original_ref
+        && !out.doomed.contains(&r)
+    {
+        out.doomed.push(r);
+    }
+    out.replaced_patterns.push(name.to_vec());
+    patterns.remove(name);
 }
 
 /// Remove marked-content blocks of hidden layers (`/OC /name BDC … EMC`, nested blocks
