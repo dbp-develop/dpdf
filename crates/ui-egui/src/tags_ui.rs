@@ -218,9 +218,25 @@ pub(crate) fn panel(
         }
     });
     let (mut earlier, mut later, mut artifact) = (false, false, false);
+    // Alt+↑ / Alt+↓ reorder siblings when the panel has the keyboard and a text field does not.
+    if can_edit && !dirty && !ui.ctx().egui_wants_keyboard_input() {
+        let (up, down) = ui.input(|i| (i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp), i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown)));
+        if up && before.is_some() {
+            earlier = true;
+        }
+        if down && after.is_some() {
+            later = true;
+        }
+    }
     ui.horizontal(|ui| {
-        earlier = ui.add_enabled(can_edit && !dirty && before.is_some(), egui::Button::new(tl!("Move tag earlier"))).clicked();
-        later = ui.add_enabled(can_edit && !dirty && after.is_some(), egui::Button::new(tl!("Move tag later"))).clicked();
+        earlier |= ui
+            .add_enabled(can_edit && !dirty && before.is_some(), egui::Button::new(tl!("Move tag earlier")))
+            .on_hover_text(tl!("Move earlier among siblings (Alt+↑)"))
+            .clicked();
+        later |= ui
+            .add_enabled(can_edit && !dirty && after.is_some(), egui::Button::new(tl!("Move tag later")))
+            .on_hover_text(tl!("Move later among siblings (Alt+↓)"))
+            .clicked();
         artifact = ui
             .add_enabled(can_edit && !dirty, egui::Button::new(tl!("Mark as artifact")))
             .on_hover_text(tl!("Remove this leaf tag from reading order and mark its direct content as an artifact"))

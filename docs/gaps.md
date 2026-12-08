@@ -1,5 +1,6 @@
 # Where PdfCraft falls short of Acrobat Pro
 
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 11: `a11y.keyboard-only` partial — F6 regions, Tags via Enter, Alt+↑/↓ sibling reorder; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 10: PKCS #11 module path, timestamp-server preferences, opt-in online OCSP/CRL and automation tools; FieldMDP / OS trust / Sign-dialog wiring remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 7: accented Latin OCR via PP-OCRv5 Latin; CJK/scripts and Unicode layer remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -43,7 +44,7 @@ update the numbers.
 | 8 | Office export weak, Office import partial | file format | 35–70 | [file-format-parity.md](file-format-parity.md) |
 | 9 | No Preflight; PDF/A partial; PDF/X and PDF/UA absent | standards | 65–115 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 10 | Signatures: PKCS #11 / timestamp / online LTV still incomplete | feature, hardware | 25–45 | [pdf-spec-parity.md](pdf-spec-parity.md) |
-| 11 | Accessibility: checker only, no tagging tools | feature | 40–70 | [target-app-parity.md](target-app-parity.md) |
+| 11 | Accessibility: text-only auto-tag; keyboard-only partial | feature | 40–70 | [target-app-parity.md](target-app-parity.md) |
 | 12 | No measured fidelity harness against Acrobat | quality | (in 2) | [target-app-parity.md](target-app-parity.md) |
 | 13 | Performance budgets and lazy loading of very large files | performance | 25–45 | this file |
 | 14 | Arabic not mirrored; no Hindi, Indonesian, Korean | localization | 25–45 | [localization-parity.md](localization-parity.md) |
@@ -221,17 +222,18 @@ update the numbers.
 
 ### 11. Accessibility: only text-only automatic structure creation
 
-- **Missing:** apply auto-tag proposals to marked content and a valid parent tree, tag fields
-  into structure trees with unusual layouts (only a direct Document root with a direct
-  ParentTree Nums array is extended),
-  visual Tags, Order and Content panels, Reading Order tool, table editor, Make Accessible action,
-  Read Out Loud; full keyboard operation of PdfCraft itself and a screen-reader audit.
-- **Evidence:** all 32 checker rules, figure alt text, tag property and sibling order edits, and
-  a bounded auto-tag preview exist. Apply writes valid structure and parent-tree links for
-  text-only files; it refuses mixed content and existing tags;
-  `a11y.keyboard-only` (P0) planned, `a11y.app-screen-reader` partial.
-- **Impact:** most untagged files still need another editor to build their structure; PdfCraft itself is
-  not yet usable without a mouse.
+- **Missing:** apply auto-tag proposals beyond text-only and simple form-field trees (mixed
+  content, unusual ParentTree layouts), a visual Reading Order tool with numbered page overlays,
+  table editor, Make Accessible action, Read Out Loud; complete keyboard operation of every
+  surface and a screen-reader audit.
+- **Evidence:** all 32 checker rules, figure alt text, tag property and sibling order edits, Tags /
+  Order / Content panel slices, and a bounded auto-tag preview/apply for text-only files exist.
+  Apply refuses mixed content and existing tags. `a11y.keyboard-only` (P0) is partial: F6 /
+  Shift+F6 cycle document, Tags/Accessibility rail, open panel, Home and left tools; Enter opens
+  Tags; Alt+↑/↓ reorder sibling tags. Menus, canvas editing and a full audit remain.
+  `a11y.app-screen-reader` partial.
+- **Impact:** most untagged files still need another editor for mixed structure; keyboard users can
+  reach Tags and reorder siblings but not operate every tool without a mouse.
 - **Estimate:** 40–70 h. **Doc:** [target-app-parity.md](target-app-parity.md).
 
 ### 12. No measured fidelity harness against Acrobat
@@ -400,6 +402,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | Gap 11: `a11y.keyboard-only` partial (F6 / Shift+F6 region focus, Tags via Enter, Alt+↑/↓ sibling reorder). Visual Reading Order overlays and full keyboard coverage remain. Estimates unchanged. |
 | 2026-10-15 | minor | Gap 12: the text oracle scores reading order as well as word F1, which is a bag of words and cannot see order; the first measurement separated 18 improvements from 6 regressions in a change F1 called unchanged on 26 of 29 files. Estimates unchanged. |
 | 2026-10-14 | minor | M1: raw-deflate fallback preserves decoding-limit errors in strict and tolerant decoding; synthetic filter and COS stream regressions. Estimates unchanged. |
 | 2026-10-15 | patch | Gap 24: record localization and installers as partial (unusable Chinese, Telugu and Arabic; unsigned Linux packages) |

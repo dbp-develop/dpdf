@@ -35,6 +35,7 @@ pub mod canvas;
 mod chrome;
 mod combine_grid;
 mod image_pick;
+mod keyboard_nav;
 mod tags_ui;
 pub use combine_grid::ThumbState as CombineThumb;
 mod combine_ui;
@@ -688,6 +689,9 @@ pub struct PdfCraftApp {
     pub doc_js: js_ui::DocJsDraft,
     pub a11y: a11y_ui::A11yState,
     pub(crate) tags_state: tags_ui::State,
+    /// Last F6 region (for cycling) and the pending paint-time focus landing (`keyboard_nav`).
+    pub(crate) keyboard_region: Option<keyboard_nav::KeyboardLanding>,
+    pub(crate) keyboard_landing: Option<keyboard_nav::KeyboardLanding>,
     /// Rules skipped by hand, for the document they were skipped in.
     pub a11y_skipped: std::collections::HashSet<(DocId, pdfcraft_engine::a11y::Rule)>,
     pub alt_draft: a11y_ui::AltDraft,
@@ -1017,6 +1021,8 @@ impl PdfCraftApp {
             doc_js: Default::default(),
             a11y: a11y_ui::A11yState::default(),
             tags_state: Default::default(),
+            keyboard_region: None,
+            keyboard_landing: None,
             a11y_skipped: Default::default(),
             alt_draft: Default::default(),
             os_key_store_ids: false,

@@ -434,3 +434,74 @@ fn finding_untagged_content_shows_the_focused_accessibility_results() {
     let active: Vec<Rule> = report.results.iter().filter(|result| result.status != Status::Skipped).map(|result| result.rule).collect();
     assert_eq!(active, [Rule::TaggedContent, Rule::TaggedAnnotations, Rule::TaggedFormFields]);
 }
+
+#[test]
+fn f6_focuses_the_tags_rail_and_enter_opens_the_panel() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("notes.pdf", None, FIXTURE.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    // F6: Document page → Tags rail.
+    assert!(h.state_mut().execute("view.focus_next_region"));
+    h.run_steps(2);
+    assert!(h.state_mut().execute("view.focus_next_region"));
+    h.run_steps(3);
+    let tags = h.get_by_label("Tags");
+    assert!(tags.is_focused(), "F6 lands on the Tags rail button");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().right, Some(RightPanel::Tags));
+}
+
+#[test]
+fn f6_then_shift_f6_returns_to_the_document_page_box() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("notes.pdf", None, FIXTURE.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state_mut().execute("view.focus_next_region")); // Document
+    h.run_steps(2);
+    assert!(h.state_mut().execute("view.focus_next_region")); // Tags
+    h.run_steps(2);
+    assert!(h.state_mut().execute("view.focus_previous_region")); // back to Document
+    h.run_steps(3);
+    assert!(page_input_focused(&h), "Shift+F6 returns to the page box");
+}
+
+fn page_input_focused(h: &Harness<'static, PdfCraftApp>) -> bool {
+    let focused = h.ctx.memory(|m| m.focused());
+    let view_id = h.state().views[0].id.0;
+    focused == Some(egui::Id::new(("page-input", view_id))) || focused == Some(egui::Id::new("page-input"))
+}
+
+#[test]
+fn alt_arrows_reorder_tags_from_the_keyboard() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("figures.pdf", None, FIGURES.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state_mut().execute("a11y.tags"));
+    h.run_steps(2);
+    h.get_by_label("Photo · 8").click();
+    h.run_steps(1);
+    // Surrender any text-field focus so Alt+↑ reaches the panel accelerators.
+    if let Some(id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowUp);
+    h.run_steps(3);
+    let s = h.state();
+    let doc = s.session.get(s.views[0].id).unwrap();
+    assert_eq!(doc.tags().into_iter().map(|tag| tag.object.num).collect::<Vec<_>>(), [6, 8, 7]);
+    assert_eq!(doc.can_undo(), Some("Move object"));
+}
