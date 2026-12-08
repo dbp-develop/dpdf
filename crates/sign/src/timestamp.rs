@@ -113,10 +113,15 @@ impl Server {
     }
 }
 
-/// Whether `url` is an allowed timestamp-server URL (`http`/`https` with a non-empty host).
+/// Whether `url` is an allowed timestamp / revocation-fetch URL (`http`/`https` with a
+/// non-empty public host). Credentials in the authority are refused (not stripped). Loopback,
+/// RFC 1918, link-local, and cloud-metadata targets are refused to block SSRF.
 pub fn validate_url(url: &str) -> Result<(), SignError> {
     if url.chars().count() > Server::MAX_URL_CHARS {
         return Err(SignError::Malformed(format!("timestamp server URL is longer than {} characters", Server::MAX_URL_CHARS)));
+    }
+    if url.contains('\n') || url.contains('\r') || url.contains(' ') {
+        return Err(SignError::Malformed("timestamp server URL contains whitespace".into()));
     }
     let lower = url.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("https://") {
@@ -126,17 +131,76 @@ pub fn validate_url(url: &str) -> Result<(), SignError> {
     } else {
         return Err(SignError::Malformed("timestamp server URL must start with http:// or https://".into()));
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split('@').next_back().unwrap_or("");
-    let host = host.split('%').next().unwrap_or(host);
-    if host.is_empty() || host == ":" || host.starts_with('[') && !host.contains(']') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
         return Err(SignError::Malformed("timestamp server URL has no host".into()));
     }
-    // Refuse credentials-in-URL and obvious non-http schemes smuggled after the scheme.
-    if url.contains('\n') || url.contains('\r') || url.contains(' ') {
-        return Err(SignError::Malformed("timestamp server URL contains whitespace".into()));
+    // Refuse userinfo entirely — do not strip and continue (SSRF / credential-leak avoidance).
+    if authority.contains('@') {
+        return Err(SignError::Malformed("timestamp server URL must not contain credentials".into()));
+    }
+    // Percent-encoded hosts can hide blocked addresses; refuse rather than decode partially.
+    if authority.contains('%') {
+        return Err(SignError::Malformed("timestamp server URL host must not be percent-encoded".into()));
+    }
+    let host = host_from_authority(authority)?;
+    if host.is_empty() {
+        return Err(SignError::Malformed("timestamp server URL has no host".into()));
+    }
+    if is_blocked_fetch_host(host) {
+        return Err(SignError::Malformed("timestamp server URL must not target a private, loopback, link-local, or metadata address".into()));
     }
     Ok(())
+}
+
+/// Host (no port) from an HTTP authority that has already been checked for `@` / `%`.
+fn host_from_authority(authority: &str) -> Result<&str, SignError> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(|| SignError::Malformed("timestamp server URL has no host".into()))?;
+        Ok(&rest[..end])
+    } else if let Some((host, port)) = authority.rsplit_once(':')
+        && !host.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        Ok(host)
+    } else if authority == ":" {
+        Err(SignError::Malformed("timestamp server URL has no host".into()))
+    } else {
+        Ok(authority)
+    }
+}
+
+/// Hosts that must never be contacted for TSA / OCSP / CRL fetches (SSRF).
+fn is_blocked_fetch_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => is_blocked_fetch_ip(ip),
+        Err(_) => false,
+    }
+}
+
+fn is_blocked_fetch_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            // Link-local fe80::/10 and unique-local fc00::/7.
+            let seg0 = v6.segments()[0];
+            if (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // IPv4-mapped / IPv4-compatible forms of blocked v4 addresses.
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_blocked_fetch_ip(std::net::IpAddr::V4(v4));
+            }
+            false
+        }
+    }
 }
 
 /// Cap and validate a preference list: at most [`Server::MAX_SERVERS`] entries, each valid.
@@ -309,10 +373,20 @@ mod tests {
     #[test]
     fn timestamp_server_urls_must_be_http_with_a_host() {
         assert!(Server::new("FreeTSA", "https://freetsa.org/tsr").is_ok());
-        assert!(Server::new("", "http://127.0.0.1:8080/tsa").is_ok());
         assert!(Server::new("x", "ftp://example.com/tsa").is_err());
         assert!(Server::new("x", "https://").is_err());
         assert!(Server::new("x", "https://example.com/tsa\nHost: evil").is_err());
         assert!(normalize_servers(vec![Server { name: String::new(), url: "https://a.example/tsr".into() }]).is_ok());
+        // Credentials in the authority are refused, never stripped.
+        assert!(validate_url("https://user:pass@freetsa.org/tsr").is_err());
+        assert!(validate_url("https://user@freetsa.org/tsr").is_err());
+        // Loopback / RFC1918 / link-local / metadata are blocked (SSRF).
+        assert!(validate_url("http://127.0.0.1:8080/tsa").is_err());
+        assert!(validate_url("http://10.0.0.1/ocsp").is_err());
+        assert!(validate_url("http://192.168.1.1/crl").is_err());
+        assert!(validate_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_url("http://[::1]/tsa").is_err());
+        assert!(validate_url("http://localhost/tsa").is_err());
+        assert!(validate_url("http://metadata.google.internal/").is_err());
     }
 }

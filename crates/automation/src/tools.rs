@@ -701,12 +701,11 @@ pub fn tools() -> Vec<ToolDef> {
             .ro()
             .cmd("sign.digital")
             .with(schema(json!({}), &[])),
-        t("sign_pkcs11_ids", "List PKCS #11 digital IDs", "Native only: signing identities on a Cryptoki module (smart card / USB token). Pass `module` (a .so/.dylib/.dll path) or set PDFCRAFT_PKCS11_MODULE. Optional `pin` logs into the token. Returns pkcs11:<fingerprint> references for sign_document. Missing modules or empty slots return a clear error — nothing is invented when hardware is absent.")
-            .ro()
+        t("sign_pkcs11_ids", "List PKCS #11 digital IDs", "Native only: signing identities on a Cryptoki module (smart card / USB token). Pass `module` (a .so/.dylib/.dll path under `--root`) or set PDFCRAFT_PKCS11_MODULE to a path under `--root`. Optional `pin` logs into the token (session state changes — not a read-only tool). Returns pkcs11:<fingerprint> references for sign_document. Missing modules or empty slots return a clear error — nothing is invented when hardware is absent.")
             .cmd("sign.digital")
             .with(schema(
                 json!({
-                    "module": { "type": "string", "description": "Path to the PKCS #11 module; defaults to PDFCRAFT_PKCS11_MODULE." },
+                    "module": { "type": "string", "description": "Path to the PKCS #11 module (confined by --root); defaults to PDFCRAFT_PKCS11_MODULE." },
                     "pin": { "type": "string", "description": "Token PIN when login is required to list private keys." },
                 }),
                 &[],

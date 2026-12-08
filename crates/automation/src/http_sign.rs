@@ -1,7 +1,10 @@
 //! Opt-in HTTP for timestamp authorities and online revocation (OCSP/CRL).
 //!
 //! The automation layer never fetches unless a tool is given an explicit URL (or `fetch: true`
-//! for LTV). Bodies are size-capped; only `http://` and `https://` are accepted.
+//! for LTV). Bodies are size-capped; only `http://` and `https://` are accepted. Redirects are
+//! disabled; private / loopback / link-local / metadata hosts are refused by
+//! [`sign::timestamp::validate_url`]. HTTPS uses the OS trust store (never panics on missing
+//! bundled roots).
 
 use std::time::Duration;
 
@@ -17,9 +20,18 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub fn new() -> Self {
-        let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().new_agent();
-        Self { agent }
+    /// Build a client with OS TLS roots and redirects disabled. Fails clearly when the system
+    /// has no trusted roots — never panics inside ureq's rustls defaults.
+    pub fn new() -> Result<Self, SignError> {
+        let roots = os_roots()?;
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            // Do not follow redirects: Location targets would bypass the pre-request host check.
+            .max_redirects(0)
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+            .build()
+            .new_agent();
+        Ok(Self { agent })
     }
 
     fn check_url(url: &str) -> Result<(), SignError> {
@@ -35,9 +47,28 @@ impl HttpClient {
     }
 }
 
+/// The certificate authorities the operating system trusts (same approach as Help ▸ Check for updates).
+fn os_roots() -> Result<ureq::tls::RootCerts, SignError> {
+    let found = rustls_native_certs::load_native_certs();
+    let certs: Vec<ureq::tls::Certificate<'static>> = found.certs.iter().map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned()).collect();
+    if certs.is_empty() {
+        return Err(SignError::Network("no trusted certificates found on this system (cannot verify HTTPS for timestamp / LTV)".into()));
+    }
+    Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+}
+
 impl Default for HttpClient {
     fn default() -> Self {
-        Self::new()
+        // Prefer a client that fails HTTPS with a clear network error over panicking later.
+        Self::new().unwrap_or_else(|_| {
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(30)))
+                .max_redirects(0)
+                .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::new_with_certs(&[])).build())
+                .build()
+                .new_agent();
+            Self { agent }
+        })
     }
 }
 
@@ -82,7 +113,7 @@ impl HttpTimestampAuthority {
     pub fn new(url: impl Into<String>) -> Result<Self, SignError> {
         let url = url.into();
         sign::timestamp::validate_url(&url)?;
-        Ok(Self { client: HttpClient::new(), url })
+        Ok(Self { client: HttpClient::new()?, url })
     }
 }
 
@@ -98,8 +129,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_non_http_urls() {
+    fn refuses_non_http_and_private_urls() {
         assert!(HttpTimestampAuthority::new("ftp://example.com/tsa").is_err());
         assert!(HttpClient::check_url("javascript:alert(1)").is_err());
+        assert!(HttpClient::check_url("http://127.0.0.1/ocsp").is_err());
+        assert!(HttpClient::check_url("http://169.254.169.254/").is_err());
+        assert!(HttpClient::check_url("https://user:pass@example.com/tsa").is_err());
+        assert!(HttpClient::check_url("https://freetsa.org/tsr").is_ok());
+    }
+
+    #[test]
+    fn builds_without_panicking() {
+        // OS roots may or may not be present in CI; construction must never panic.
+        let _ = HttpClient::new();
+        let _ = HttpClient::default();
     }
 }

@@ -4879,16 +4879,25 @@ fn digital_ids_signing_and_validation_through_tools() {
     // A Keychain identity that doesn't exist (macOS) or Keychains at all (elsewhere).
     assert!(matches!(a.call("sign_document", &json!({ "doc": doc, "id": "keychain:No Such Signer", "out": "k.pdf" })), Err(ToolError::Failed(_))));
     assert!(matches!(a.call("sign_document", &json!({ "doc": doc, "id": "windows:No Such Signer", "out": "w.pdf" })), Err(ToolError::Failed(_))));
-    // PKCS #11 without a module / with a missing library is a clear failure, never a panic.
+    // PKCS #11 without a module / outside --root / missing under root: clear failure, never a panic.
     assert!(matches!(a.call("sign_pkcs11_ids", &json!({})), Err(ToolError::Failed(_))));
     assert!(matches!(a.call("sign_pkcs11_ids", &json!({ "module": "/no/such/pkcs11-module.so" })), Err(ToolError::Failed(_))));
+    assert!(matches!(a.call("sign_pkcs11_ids", &json!({ "module": "missing-pkcs11.so" })), Err(ToolError::Failed(_))));
     assert!(matches!(
-        a.call("sign_document", &json!({ "doc": doc, "id": "pkcs11:deadbeef", "module": "/no/such/pkcs11-module.so", "out": "t.pdf" })),
+        a.call("sign_document", &json!({ "doc": doc, "id": "pkcs11:deadbeef", "module": "/etc/passwd", "out": "t.pdf" })),
         Err(ToolError::Failed(_))
     ));
-    // Timestamp / LTV tools refuse missing inputs without opening the network.
+    // Timestamp / LTV tools refuse missing inputs, private hosts, and credentials without opening the network.
     assert!(matches!(
         a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "ftp://example.com/tsa", "out": "ts.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(
+        a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "http://127.0.0.1/tsa", "out": "ts.pdf" })),
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(
+        a.call("sign_timestamp_document", &json!({ "doc": doc, "timestamp_url": "https://user:pass@freetsa.org/tsr", "out": "ts.pdf" })),
         Err(ToolError::Failed(_))
     ));
     assert!(matches!(a.call("sign_embed_ltv", &json!({ "doc": doc, "out": "ltv.pdf" })), Err(ToolError::InvalidArgs(_))));
@@ -4942,87 +4951,37 @@ fn digital_ids_signing_and_validation_through_tools() {
 
 #[test]
 fn timestamp_and_ltv_tools_with_local_evidence() {
-    use pdfcraft_engine::sign::{self, DigestAlg, Time, pkcs12};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::thread;
+    use pdfcraft_engine::sign::{self, pkcs12};
 
     let dir = workdir("signing-tsa-ltv");
     let mut a = auto(&dir);
     ok(&mut a, "sign_id_create", json!({ "name": "Ada Lovelace", "key": "p256", "password": "secret12", "path": "ada.p12" }));
-    // A separate TSA identity, served over loopback HTTP (no TLS, no public network).
-    let tsa_id = {
-        let key = sign::PrivateKey::generate_p256().unwrap();
-        let dn = sign::Name::build("Test TSA", "", "dpdf", "", "AU");
-        let cert = sign::Certificate::self_signed(&dn, &key, Time::from_unix(1_700_000_000), 5, &[1, 2, 3]).unwrap();
-        Arc::new(pkcs12::DigitalId { key, certificate: cert, chain: Vec::new(), friendly_name: Some("Test TSA".into()) })
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let url = format!("http://127.0.0.1:{port}/tsa");
-    let tsa = Arc::clone(&tsa_id);
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        // Read headers, then exactly Content-Length body bytes (ureq may not fill one read).
-        let (body_start, content_len) = loop {
-            let n = stream.read(&mut chunk).unwrap_or(0);
-            if n == 0 {
-                break (buf.len(), 0);
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let headers = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
-                let len = headers
-                    .lines()
-                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
-                    .unwrap_or(0);
-                break (header_end + 4, len);
-            }
-            if buf.len() > 64 * 1024 {
-                break (buf.len(), 0);
-            }
-        };
-        while buf.len().saturating_sub(body_start) < content_len {
-            let n = stream.read(&mut chunk).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        let end = body_start.saturating_add(content_len);
-        let der = buf.get(body_start..end).unwrap_or(&[]);
-        let reply = match sign::timestamp::parse_request(der) {
-            Ok(q) => sign::timestamp::respond(&tsa.key, &tsa.certificate, &[], DigestAlg::Sha256, &q, "1.2.3.4.5", Time::from_unix(1_700_000_000), 1)
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        let status = if reply.is_empty() { "400 Bad Request" } else { "200 OK" };
-        let header =
-            format!("HTTP/1.1 {status}\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.write_all(&reply);
-    });
 
     let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    let signed =
-        ok(&mut a, "sign_document", json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "timestamp_url": url, "out": "signed-bt.pdf" }));
-    assert!(signed["signature"]["timestamp"].as_bool().unwrap_or(false) || signed["signature"]["timestamp_time"].is_string());
-    server.join().unwrap();
+    // Loopback / metadata / credentials are refused before any socket opens (SSRF hardening).
+    for bad_url in [
+        "http://127.0.0.1:9/tsa",
+        "http://10.0.0.1/tsa",
+        "http://169.254.169.254/latest/",
+        "http://localhost/tsa",
+        "https://user:pass@example.com/tsa",
+    ] {
+        let err =
+            a.call("sign_document", &json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "timestamp_url": bad_url, "out": "deny.pdf" }));
+        assert!(matches!(err, Err(ToolError::Failed(_))), "{bad_url}: {err:?}");
+    }
+    let signed = ok(&mut a, "sign_document", json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "out": "signed-bb.pdf" }));
+    assert_eq!(signed["signature"]["status"], "unknown");
 
-    // Caller-supplied LTV: embed the signer's certificate bytes as DSS certs (no network).
-    let doc2 = ok(&mut a, "doc_open", json!({ "path": "signed-bt.pdf" }))["doc"].as_u64().unwrap();
-    std::fs::copy(dir.join("ada.p12"), dir.join("ada-cert.p12")).unwrap();
-    // Export the leaf cert as PEM for the certs[] path.
+    // Caller-supplied LTV: PEM cert files are parsed to DER before DSS embed (no network).
+    let doc2 = ok(&mut a, "doc_open", json!({ "path": "signed-bb.pdf" }))["doc"].as_u64().unwrap();
     let id = pkcs12::open(&std::fs::read(dir.join("ada.p12")).unwrap(), "secret12").unwrap();
     std::fs::write(dir.join("ada.cer"), sign::x509::to_pem(&id.certificate)).unwrap();
     let ltv = ok(&mut a, "sign_embed_ltv", json!({ "doc": doc2, "certs": ["ada.cer"], "out": "ltv.pdf" }));
     assert_eq!(ltv["certs"], 1);
     assert!(dir.join("ltv.pdf").exists());
     // fetch: true without an issuer in the chain (self-signed ID) fails clearly — no invented network.
-    let doc3 = ok(&mut a, "doc_open", json!({ "path": "signed-bt.pdf" }))["doc"].as_u64().unwrap();
+    let doc3 = ok(&mut a, "doc_open", json!({ "path": "signed-bb.pdf" }))["doc"].as_u64().unwrap();
     let err = a.call("sign_embed_ltv", &json!({ "doc": doc3, "fetch": true, "out": "fetch.pdf" }));
     assert!(matches!(err, Err(ToolError::InvalidArgs(_)) | Err(ToolError::Failed(_))), "{err:?}");
 }

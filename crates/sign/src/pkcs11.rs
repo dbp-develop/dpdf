@@ -127,10 +127,12 @@ fn load_cert(session: &Session, handle: ObjectHandle) -> Result<(Certificate, Ve
 }
 
 fn find_private_key(session: &Session, id: &[u8]) -> Result<Option<ObjectHandle>, SignError> {
-    let mut template = vec![Attribute::Class(ObjectClass::PRIVATE_KEY)];
-    if !id.is_empty() {
-        template.push(Attribute::Id(id.to_vec()));
+    // An empty CKA_ID must never be paired with "the first private key on the token" — that
+    // silently signs with the wrong key when several objects share a blank id.
+    if id.is_empty() {
+        return Ok(None);
     }
+    let template = vec![Attribute::Class(ObjectClass::PRIVATE_KEY), Attribute::Id(id.to_vec())];
     let found = session.find_objects(&template).map_err(|e| bad(format!("couldn't list PKCS #11 private keys: {}", describe_err(e))))?;
     Ok(found.into_iter().next())
 }
@@ -140,8 +142,13 @@ fn login_if_needed(session: &Session, pin: Option<&str>) -> Result<(), SignError
         return Ok(());
     };
     let auth = AuthPin::new(pin.into());
-    session.login(UserType::User, Some(&auth)).map_err(|e| bad(format!("PKCS #11 login failed (is the PIN correct?): {}", describe_err(e))))?;
-    Ok(())
+    match session.login(UserType::User, Some(&auth)) {
+        Ok(()) => Ok(()),
+        // Login is token-wide across sessions on many Cryptoki modules; a second session that
+        // already inherits the login returns CKR_USER_ALREADY_LOGGED_IN — treat as success.
+        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => Ok(()),
+        Err(e) => Err(bad(format!("PKCS #11 login failed (is the PIN correct?): {}", describe_err(e)))),
+    }
 }
 
 /// List signing identities on `module` (path to a Cryptoki `.so`/`.dylib`/`.dll`).

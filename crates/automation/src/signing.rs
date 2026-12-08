@@ -191,9 +191,7 @@ impl Automation {
         if let Some(r) = a.str("id")?.strip_prefix("pkcs11:") {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let module = sign::pkcs11::module_path(a.opt_str("module")?).map_err(failed)?;
-                // Module paths are Cryptoki libraries on the machine, not document files under
-                // --root; only the document and output paths stay confined.
+                let module = self.resolve_pkcs11_module(a)?;
                 return sign::pkcs11::find(&module, &format!("pkcs11:{r}"), a.opt_str("pin")?).map_err(failed);
             }
             #[cfg(target_arch = "wasm32")]
@@ -330,7 +328,19 @@ impl Automation {
             }
             Ok(out)
         };
-        evidence.certs = load_blobs(a.get("certs"), "certs")?;
+        // Cert files may be PEM or DER; DSS embeds DER only.
+        evidence.certs = {
+            let blobs = load_blobs(a.get("certs"), "certs")?;
+            let mut der = Vec::new();
+            for bytes in blobs {
+                for cert in sign::x509::load_certificates(&bytes).map_err(failed)? {
+                    if !der.iter().any(|b| b == &cert.raw) {
+                        der.push(cert.raw);
+                    }
+                }
+            }
+            der
+        };
         evidence.ocsps = load_blobs(a.get("ocsps"), "ocsps")?;
         evidence.crls = load_blobs(a.get("crls"), "crls")?;
         if a.opt_bool("fetch")?.unwrap_or(false) {
@@ -362,7 +372,7 @@ impl Automation {
                 .ok_or_else(|| {
                     bad("fetch: true needs a signed signature whose certificate chain includes an issuer (sign with a .p12 that embeds issuers, or pass certs)")
                 })?;
-            let client = crate::http_sign::HttpClient::new();
+            let client = crate::http_sign::HttpClient::new().map_err(failed)?;
             let fetched = sign::revocation::fetch_evidence(&chain, &client).map_err(failed)?;
             for c in fetched.certs {
                 if !evidence.certs.iter().any(|b| b == &c) {
@@ -397,10 +407,18 @@ impl Automation {
         }))
     }
 
+    /// Resolve a PKCS #11 module path through `--root` confinement (same as document paths).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_pkcs11_module(&self, a: &Args) -> Result<std::path::PathBuf> {
+        let raw = sign::pkcs11::module_path(a.opt_str("module")?).map_err(failed)?;
+        self.resolve(&raw.to_string_lossy(), false)
+    }
+
     /// List PKCS #11 identities on a Cryptoki module (opt-in path / PDFCRAFT_PKCS11_MODULE).
+    /// Not read-only: loading a module and optional PIN login can change token session state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sign_pkcs11_ids(&self, a: &Args) -> Result<Value> {
-        let module = sign::pkcs11::module_path(a.opt_str("module")?).map_err(failed)?;
+        let module = self.resolve_pkcs11_module(a)?;
         let ids = sign::pkcs11::list(&module, a.opt_str("pin")?).map_err(failed)?;
         let list: Vec<Value> = ids
             .iter()
