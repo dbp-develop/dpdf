@@ -2113,14 +2113,37 @@ fn stream_safe_budget() -> usize {
 }
 
 struct StreamSafeWalk {
-    /// Memo of indirect objects already resolved for this walk (persistent across the DAG, not a path stack).
-    memo: HashMap<u32, Object>,
+    /// Memo keyed by (object number, remaining depth). Depth matters: a truncated result at low
+    /// depth must not be reused for a shallower reference to the same object.
+    memo: HashMap<(u32, u8), Object>,
     nodes: usize,
     budget: usize,
 }
 
+fn charge_nodes(walk: &mut StreamSafeWalk, n: usize) -> Option<()> {
+    if n == 0 {
+        return Some(());
+    }
+    if walk.nodes.saturating_add(n) > walk.budget {
+        return None;
+    }
+    walk.nodes = walk.nodes.saturating_add(n);
+    Some(())
+}
+
+/// How many nodes a already-resolved stream-safe tree contributes when cloned into the output.
+/// Memo hits must pay this, or a shared DAG expands exponentially in the inlined dict.
+fn object_expand_cost(o: &Object) -> usize {
+    match o {
+        Object::Dict(d) => d.iter().take(256).fold(1usize, |n, (_, v)| n.saturating_add(object_expand_cost(v))),
+        Object::Array(a) => a.iter().take(256).fold(1usize, |n, v| n.saturating_add(object_expand_cost(v))),
+        _ => 1,
+    }
+}
+
 /// Inline a property dictionary for a content-stream BDC operand: follow nested refs, memoize
-/// shared ones, drop streams, and abort the whole walk when the node budget is exceeded.
+/// shared ones at a given depth, charge clone expansion against the node budget, drop streams,
+/// and abort the whole walk when the budget is exceeded.
 fn stream_safe_dict(doc: &Document, dict: &Dict) -> Option<Dict> {
     let mut walk = StreamSafeWalk { memo: HashMap::new(), nodes: 0, budget: stream_safe_budget() };
     match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut walk)? {
@@ -2133,20 +2156,21 @@ fn stream_safe_object(doc: &Document, o: &Object, depth: u8, walk: &mut StreamSa
     if depth == 0 {
         return Some(Object::Null);
     }
-    if walk.nodes >= walk.budget {
-        return None;
-    }
-    walk.nodes = walk.nodes.saturating_add(1);
     if let Object::Ref(r) = o {
-        if let Some(cached) = walk.memo.get(&r.num) {
-            return Some(cached.clone());
+        let key = (r.num, depth);
+        if let Some(cached) = walk.memo.get(&key).cloned() {
+            // Cloning into the parent duplicates the whole subtree in the content stream.
+            charge_nodes(walk, object_expand_cost(&cached))?;
+            return Some(cached);
         }
-        // Cycle guard before recursing; replaced with the real value on the way back.
-        walk.memo.insert(r.num, Object::Null);
+        charge_nodes(walk, 1)?;
+        // Cycle guard for this (num, depth); replaced with the real value on the way back.
+        walk.memo.insert(key, Object::Null);
         let resolved = stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), walk)?;
-        walk.memo.insert(r.num, resolved.clone());
+        walk.memo.insert(key, resolved.clone());
         return Some(resolved);
     }
+    charge_nodes(walk, 1)?;
     match o {
         Object::Dict(d) => {
             let mut out = Dict::new();

@@ -5413,31 +5413,8 @@ fn empty_show_ops_do_not_block_structure_tag_rewrap() {
     assert!(joined.contains("/MCID 0"), "{joined}");
 }
 
-/// A unique nested property chain past the node budget must fail closed (minimal MCID +
-/// refreshed ActualText), not walk without a cap. Shared-ref memo alone is not enough.
-#[test]
-fn stream_safe_dict_enforces_total_node_budget() {
-    // Root → Bomb → 20 unique dicts ending in /Marker. Budget 8 aborts before Marker.
-    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
-    let mut objs: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".into(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
-        ),
-        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-        "<< /MCID 0 /ActualText (Hello) /Bomb 8 0 R >>".into(),
-    ];
-    let chain = 20usize;
-    for i in 0..chain {
-        let num = 8 + i;
-        if i + 1 < chain {
-            objs.push(format!("<< /N {} /X {} 0 R >>", i, num + 1));
-        } else {
-            objs.push(format!("<< /N {i} /Marker (deep-marker) >>"));
-        }
-    }
+/// Helper: build a one-page PDF from indirect objects 1..N (catalog through page resources).
+fn pdf_from_objs(objs: &[String]) -> Document {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -5450,7 +5427,29 @@ fn stream_safe_dict_enforces_total_node_budget() {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
-    let mut doc = Document::open(Arc::new(out)).unwrap();
+    Document::open(Arc::new(out)).unwrap()
+}
+
+/// A unique nested property chain past the node budget must fail closed (minimal MCID +
+/// refreshed ActualText), not walk without a cap. Shared-ref memo alone is not enough.
+#[test]
+fn stream_safe_dict_enforces_total_node_budget() {
+    // Contiguous chain object 7→8→9 ending in /Marker (within depth=8). Budget 8 aborts first.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 7 0 R >>".into(),
+        "<< /N 0 /X 8 0 R >>".into(),
+        "<< /N 1 /X 9 0 R >>".into(),
+        "<< /N 2 /Marker (deep-marker) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
     text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(8)));
     let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited budget"), &Default::default());
     text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
@@ -5459,7 +5458,7 @@ fn stream_safe_dict_enforces_total_node_budget() {
     let joined = streams(&doc, 0).join("\n");
     assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited budget", "{joined}");
     assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
-    // Without the budget the walk would inline /Marker; fail-closed keeps it out of the stream.
+    // Without the budget the short chain inlines /Marker; fail-closed keeps it out.
     assert!(!joined.contains("deep-marker"), "budget must abort before Marker: {joined}");
     assert!(!joined.contains("/Bomb"), "hostile nest must not be inlined: {joined}");
     let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
@@ -5469,6 +5468,78 @@ fn stream_safe_dict_enforces_total_node_budget() {
     };
     assert!(props.get(b"MCID").is_some(), "{joined}");
     assert!(matches!(props.get(b"ActualText"), Some(Object::String(s)) if s.to_text().contains("Edited budget")), "{joined}");
+}
+
+/// Memo hits must charge the cloned subtree size. A wide fan-out of one shared leaf otherwise
+/// stays under a unique-object budget while exploding the inlined property list.
+#[test]
+fn stream_safe_dict_charges_memoized_clone_expansion() {
+    // Object 7 = leaf; object 8 = dict with 40 keys each pointing at 7. Budget 64 fails on clone cost.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let fan: String = (1..=40).map(|i| format!("/K{i} 7 0 R")).collect::<Vec<_>>().join(" ");
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 8 0 R >>".into(),
+        "<< /Mark (dag-leaf) >>".into(),
+        format!("<< {fan} >>"),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(64)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited clone"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited clone", "{joined}");
+    // Without clone-cost charging, /Bomb inlines with many dag-leaf copies; fail-closed drops it.
+    assert!(!joined.contains("dag-leaf"), "clone expansion must hit the budget: {joined}");
+    assert!(!joined.contains("/Bomb"), "{joined}");
+}
+
+/// A depth-truncated memo entry must not poison a later, shallower reference to the same object.
+#[test]
+fn stream_safe_memo_does_not_reuse_depth_truncated_results() {
+    // /A burns depth through nested dicts so S is first seen with depth 1 (resolves to Null);
+    // /Z then references S with depth left. Insertion order walks /A before /Z. S = object 8.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let deep = "<< /A1 << /A2 << /A3 << /A4 << /A5 << /A6 8 0 R >> >> >> >> >> >>";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        format!("<< /MCID 0 /ActualText (Hello) /A {deep} /Z 8 0 R >>"),
+        "<< /Skip (unused) >>".into(), // 7 — spacer so S is 8
+        "<< /Keep (kept-shallow) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    // Plenty of budget so only depth/memo behaviour is under test.
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(512)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited depth"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited depth", "{joined}");
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("expected inline dict, got {other:?}: {joined}"),
+    };
+    // Num-only memo would cache Null from the deep visit and drop /Keep on /Z.
+    assert!(
+        matches!(props.get(b"Z"), Some(Object::Dict(d)) if matches!(d.get(b"Keep"), Some(Object::String(s)) if s.to_text().contains("kept-shallow"))),
+        "shallow ref must not reuse depth-truncated memo: {joined}"
+    );
 }
 
 /// Inlining a named property list must deep-resolve nested refs (`/Alt`, …). Leaving `n 0 R`
