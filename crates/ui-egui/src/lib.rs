@@ -2944,8 +2944,8 @@ pub(crate) fn copy_refused() -> &'static str {
 
 impl PdfCraftApp {
     /// Whether text and images may be copied out of document `id`; says why not when they may
-    /// not. Reading aloud and accessibility tools don't ask (assistive technology may read
-    /// anything, §7.6.4.2).
+    /// not. Assistive extraction still follows Table 22 bit 10 via
+    /// [`pdfcraft_engine::Document::allows_accessibility_extraction`].
     pub(crate) fn may_copy(&mut self, id: DocId) -> bool {
         if self.session.get(id).is_none_or(pdfcraft_engine::Document::allows_copying) {
             return true;

@@ -157,6 +157,11 @@ pub struct Stream {
 }
 
 /// Upper bound for a single decoded stream (decompression-bomb defence).
+///
+/// 1 GiB per stream matches the historical ceiling. Hayro caps non-image Flate/LZW/RunLength at
+/// 256 MiB; a known-size image may still decode up to this limit. There is no document-wide
+/// decoded-bytes budget yet (`core.lazy-loading` / `ByteSource`); several large streams can still
+/// exhaust memory while each stays within this cap.
 pub const MAX_DECODED: usize = 1 << 30;
 
 impl Stream {

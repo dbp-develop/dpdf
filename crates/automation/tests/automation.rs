@@ -1943,14 +1943,25 @@ fn protecting_through_tools() {
         ("doc_export_images", json!({ "doc": re, "folder": "pages" })),
         ("doc_export_all_images", json!({ "doc": re, "folder": "images" })),
         ("doc_export_office", json!({ "doc": re, "path": "out.docx" })),
+        ("page_render", json!({ "doc": re, "page": 1, "dpi": 72 })),
     ] {
         match b.call(tool, &args) {
             Err(ToolError::Failed(m)) => assert!(m.contains("don't allow copying"), "{tool}: {m}"),
             other => panic!("{tool} is refused: {other:?}"),
         }
     }
+    assert!(matches!(b.render_pixels(re, 1, 1.0), Err(ToolError::Failed(m)) if m.contains("don't allow copying")));
     assert!(!dir.join("out.txt").exists() && !dir.join("pages").exists() && !dir.join("out.docx").exists());
-    assert_eq!(ok(&mut b, "text_find", json!({ "doc": re, "query": "Page" }))["count"], 3);
+    // Search keeps working for count and locations, but withholds the matched characters.
+    let found = ok(&mut b, "text_find", json!({ "doc": re, "query": "Page" }));
+    assert_eq!(found["count"], 3);
+    let matches = found["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 3);
+    for m in matches {
+        assert_eq!(m["text"], "", "matched text is withheld when copying is off: {m}");
+        assert!(m["rects"].as_array().is_some_and(|r| !r.is_empty()), "locations stay: {m}");
+        assert!(m["page"].as_u64().is_some_and(|p| (1..=3).contains(&p)), "page stays: {m}");
+    }
     // With the permissions password everything is possible, including removing security.
     let owner = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "boss" }))["doc"].as_u64().unwrap();
     assert!(ok(&mut b, "text_extract", json!({ "doc": owner }))["pages"][0]["text"].as_str().is_some_and(|t| t.contains("Page")));
@@ -1958,6 +1969,43 @@ fn protecting_through_tools() {
     ok(&mut b, "doc_save", json!({ "doc": owner, "path": "open.pdf" }));
     let mut c = auto(&dir);
     ok(&mut c, "doc_open", json!({ "path": "open.pdf" }));
+}
+
+/// Table 22 bit 10: when copying and accessibility extraction are both clear, tag text is refused.
+#[test]
+fn accessibility_tag_content_honours_bit_10() {
+    let dir = workdir("a11y-bit10");
+    let paragraph = |a: &mut Automation, doc: u64| {
+        let tags = ok(a, "accessibility_tags", json!({ "doc": doc }));
+        let tag = tags["tags"].as_array().unwrap().iter().find(|t| t["type"] == "P").expect("a paragraph tag");
+        (tag["object"].as_u64().unwrap(), tag["generation"].as_u64().unwrap_or(0))
+    };
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "accessibility_autotag_apply", json!({ "doc": doc }));
+    // Accessibility left on (default): tag text is allowed even when copying is off.
+    ok(&mut a, "doc_protect", json!({ "doc": doc, "permissions_password": "boss", "copy": false, "accessibility": true, "changes": "none" }));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "a11y-on.pdf" }));
+    let mut b = auto(&dir);
+    let on = ok(&mut b, "doc_open", json!({ "path": "a11y-on.pdf" }))["doc"].as_u64().unwrap();
+    let (object, generation) = paragraph(&mut b, on);
+    let content = ok(&mut b, "accessibility_tag_content", json!({ "doc": on, "object": object, "generation": generation }));
+    assert!(content["count"].as_u64().unwrap() >= 1);
+    assert!(content["content"][0]["text"].as_str().is_some_and(|t| t.contains("Page")), "{content}");
+    // Both bits clear: refuse.
+    let mut c = auto(&dir);
+    let locked = ok(&mut c, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut c, "accessibility_autotag_apply", json!({ "doc": locked }));
+    ok(&mut c, "doc_protect", json!({ "doc": locked, "permissions_password": "boss", "copy": false, "accessibility": false, "changes": "none" }));
+    ok(&mut c, "doc_save", json!({ "doc": locked, "path": "a11y-off.pdf" }));
+    let mut d = auto(&dir);
+    let off = ok(&mut d, "doc_open", json!({ "path": "a11y-off.pdf" }))["doc"].as_u64().unwrap();
+    // Tag listing itself stays; only extracting tag text is gated.
+    let (object, generation) = paragraph(&mut d, off);
+    match d.call("accessibility_tag_content", &json!({ "doc": off, "object": object, "generation": generation })) {
+        Err(ToolError::Failed(m)) => assert!(m.contains("don't allow extracting text for accessibility"), "{m}"),
+        other => panic!("tag content is refused when bits 5 and 10 are clear: {other:?}"),
+    }
 }
 
 /// A form secured with "fill-sign" changes and no open password (how secured forms are usually

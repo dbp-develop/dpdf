@@ -89,7 +89,7 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
     } else {
         false
     };
-    let mut cleared = 0usize;
+    let mut changed = 0usize;
     for j in 0..h {
         // Image space has its origin at the bottom left; row 0 is at the top.
         let v0 = 1.0 - (j + 1) as f64 / h as f64;
@@ -107,21 +107,26 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
             if !rects.iter().any(|r| overlaps(*r, pixel_box, 0.0)) {
                 continue;
             }
-            cleared += 1;
             // `bytes * 8` fits, and every bit index is below it, so this arithmetic can't overflow.
             let start = j * row_bits + i * bits_per_pixel;
             for bit in start..start + bits_per_pixel {
                 let (byte, shift) = (bit / 8, 7 - bit % 8);
                 let b = data.get_mut(byte)?;
+                let before = *b;
                 if clear_bit {
                     *b |= 1 << shift;
                 } else {
                     *b &= !(1 << shift);
                 }
+                if *b != before {
+                    changed = changed.saturating_add(1);
+                }
             }
         }
     }
-    if cleared == 0 {
+    // Already blank under the marks (or no intersecting samples): nothing to rewrite. Verify
+    // uses the same path, so a cleared copy must not count as residue.
+    if changed == 0 {
         return Some(None);
     }
     let mut dict = s.dict.clone();

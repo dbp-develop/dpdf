@@ -288,6 +288,78 @@ fn vectors_are_removed_or_clipped_and_inline_images_go() {
     assert!(c.contains("150 150 m"), "the line elsewhere stays");
 }
 
+/// A tiling pattern whose cell draws secret text: apply must rewrite the pattern stream, and the
+/// saved file must not keep the secret (verify also walks Pattern resources).
+#[test]
+fn tiling_pattern_text_under_a_mark_does_not_survive() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (REDPATTERNSECRET) Tj ET",
+    );
+    let mut doc = one_page(b"/Pattern cs /P1 scn 0 0 300 300 re f", "/Pattern << /P1 7 0 R >>", vec![pattern]);
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1, "verify sees pattern glyphs before apply");
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"REDPATTERNSECRET".len()).any(|w| w == b"REDPATTERNSECRET"), "pattern text survived the save");
+    let mut saved = Document::open(Arc::new(bytes)).unwrap();
+    assert_eq!(under(&mut saved, 0, &[[0.0, 0.0, 300.0, 300.0]]), 0);
+}
+
+/// Shadings under a mark are dropped (not only clipped) so samples cannot survive.
+#[test]
+fn shadings_under_a_mark_are_removed_not_only_clipped() {
+    let mut doc = one_page(
+        b"/Sh1 sh",
+        "/Shading << /Sh1 7 0 R >>",
+        vec![b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 300] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_vec()],
+    );
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1, "verify counts a leftover shading");
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let c = content(&doc, 0);
+    assert!(!c.contains(" sh"), "shading paint must go: {c}");
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(res.get(b"Shading").is_none_or(|s| saved.resolve(s).as_dict().is_none_or(|d| d.is_empty())));
+}
+
+/// Verify mode counts image XObjects under a mark (not only inline images).
+#[test]
+fn verify_counts_image_xobjects_under_a_mark() {
+    let img = stream("/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", [1, 2, 3, 4]);
+    let mut doc = one_page(b"q 50 0 0 50 20 230 cm /Im1 Do Q", "/XObject << /Im1 7 0 R >>", vec![img]);
+    assert!(under(&mut doc, 0, &[[0.0, 200.0, 300.0, 300.0]]) >= 1);
+}
+
+/// Apply also clears metadata / bookmarks / attachments / private data that can hold redacted words.
+#[test]
+fn apply_scrubs_metadata_bookmarks_attachments_and_private_data() {
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /PieceInfo << /App << /Private (REDACTMEPRIVATE) >> >> /Names << /EmbeddedFiles << /Names [(secret.txt) 8 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 10 Tf 20 200 Td (REDACTMEPAGE) Tj ET"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 1 >>".to_vec(),
+        b"<< /Type /Filespec /F (secret.txt) /EF << /F 10 0 R >> >>".to_vec(),
+        b"<< /Title (REDACTMEBOOKMARK) /Parent 7 0 R >>".to_vec(),
+        stream("", b"REDACTMEATTACH"),
+        b"<< /Title (REDACTMEINFO) >>".to_vec(),
+    ]);
+    let info = ObjRef::new(11, 0);
+    doc.trailer_mut().set(b"Info".to_vec(), Object::Ref(info));
+    mark(&mut doc, 0, &[[0.0, 180.0, 300.0, 220.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    for secret in [b"REDACTMEPAGE".as_slice(), b"REDACTMEINFO", b"REDACTMEBOOKMARK", b"REDACTMEATTACH", b"REDACTMEPRIVATE"] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret), "{} survived", String::from_utf8_lossy(secret));
+    }
+}
+
 #[test]
 fn shared_form_xobjects_are_copied_not_changed() {
     let form =

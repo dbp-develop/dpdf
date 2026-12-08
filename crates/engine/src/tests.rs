@@ -1192,6 +1192,8 @@ fn copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner() {
     let id = s.open("r.pdf", None, bytes.clone(), None).unwrap();
     let d = s.get(id).unwrap();
     assert!(!d.allows_copying());
+    // Default AES-256 protection still leaves bit 10 set when only bit 5 is cleared above.
+    assert!(d.allows_accessibility_extraction(), "bit 10 still allows assistive extraction");
     assert!(d.allows_printing() && d.allows_modification() && d.allows_assembly(), "only copying is withheld");
     assert_eq!(d.check_copying(), Err(EditError::NotPermitted("copying text and images")));
     assert!(d.page_image_file(0, 0).unwrap_err().contains("don't allow copying"));
@@ -1205,9 +1207,16 @@ fn copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner() {
     let oid = s.open("r.pdf", None, bytes, Some("owner")).unwrap();
     assert!(s.get(oid).unwrap().allows_copying());
     assert!(extracting.iter().all(|c| enabled(&s, oid, c)));
+    // Both bit 5 and bit 10 clear: assistive extraction is refused too.
+    let locked = protected("", "owner", -1 ^ (0b1_0000 | 0b10_0000_0000));
+    let aid = s.open("a11y-off.pdf", None, locked, None).unwrap();
+    assert!(!s.get(aid).unwrap().allows_copying());
+    assert!(!s.get(aid).unwrap().allows_accessibility_extraction());
+    assert_eq!(s.get(aid).unwrap().check_accessibility_extraction(), Err(EditError::NotPermitted("extracting text for accessibility")));
     // Unencrypted documents allow everything.
     let (s, plain) = session_with(1);
     assert!(s.get(plain).unwrap().check_copying().is_ok() && extracting.iter().all(|c| enabled(&s, plain, c)));
+    assert!(s.get(plain).unwrap().allows_accessibility_extraction());
 }
 
 #[test]

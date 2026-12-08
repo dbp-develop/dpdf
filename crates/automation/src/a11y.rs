@@ -515,7 +515,8 @@ impl Automation {
         let object = u32::try_from(a.int("object")?).map_err(|_| ToolError::InvalidArgs("object must be a positive tag object number".into()))?;
         let generation =
             u16::try_from(a.int("generation")?).map_err(|_| ToolError::InvalidArgs("generation must be a PDF object generation".into()))?;
-        let content = self.doc(a)?.tag_content(pdfcraft_cos::ObjRef { num: object, generation }).map_err(failed)?;
+        // Table 22 bit 10 (or bit 5): refuse when both copy and accessibility extraction are off.
+        let content = self.doc_for_accessibility(a)?.tag_content(pdfcraft_cos::ObjRef { num: object, generation }).map_err(failed)?;
         Ok(
             json!({ "count": content.len(), "content": content.into_iter().map(|item| json!({ "page": item.page.map(|p| p + 1), "mcid": item.mcid, "text": item.text })).collect::<Vec<_>>() }),
         )

@@ -4,13 +4,17 @@
 //! creates them. [`apply`] then removes everything under the marks, for good:
 //! - text glyphs (the rest of each line keeps its position), inline images, and paths that the
 //!   marks cover; images and vectors partly under a mark lose the covered part;
-//! - content inside form XObjects (rewritten as new objects, so pages sharing them keep theirs);
+//! - content inside form XObjects and tiling `/Pattern` resources (rewritten as new objects);
+//! - shadings under a mark (dropped, not merely clipped, so samples cannot survive);
 //! - comments, links and form fields whose rectangle overlaps a mark;
+//! - document metadata, bookmarks, attachments and private application data (so redacted words
+//!   cannot remain outside page content);
 //! - the marks themselves, replaced by boxes in their fill colour (with their overlay text)
 //!   drawn into the page.
 //!
-//! A verification pass then re-reads every redacted page; if any glyph or inline image is still
-//! under a region the whole operation fails (callers keep the previous document: fail-closed).
+//! A verification pass then re-reads every redacted page; if any glyph, inline image, image
+//! XObject, pattern content or shading is still under a region the whole operation fails
+//! (callers keep the previous document: fail-closed).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -393,24 +397,46 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
             new_list[i] = Object::Ref(doc.add(Object::Stream(Stream::flate(dict, &bytes))));
             changed = true;
         }
-        if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
+        if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() || !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
             let mut res = resources.clone();
+            let page_content: Vec<Vec<u8>> = new_list
+                .iter()
+                .map(|o| match &*doc.resolve(o) {
+                    Object::Stream(s) => s.decoded().unwrap_or_default(),
+                    _ => Vec::new(),
+                })
+                .collect();
             if !out.xobjects.is_empty() || !out.replaced.is_empty() {
                 let mut xo = res.get(b"XObject").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
                 // A full save keeps whatever is still referenced: unlink the originals this page no
                 // longer draws so the removed image or form bytes cannot survive in the saved file.
-                let page_content: Vec<Vec<u8>> = new_list
-                    .iter()
-                    .map(|o| match &*doc.resolve(o) {
-                        Object::Stream(s) => s.decoded().unwrap_or_default(),
-                        _ => Vec::new(),
-                    })
-                    .collect();
                 interp::prune(&mut xo, &out.replaced, &page_content);
                 for (n, r) in &out.xobjects {
                     xo.set(n.clone(), Object::Ref(*r));
                 }
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
+            }
+            if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
+                let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                for n in &out.replaced_patterns {
+                    let still = page_content.iter().any(|c| {
+                        pdfcraft_content::parse(c)
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op.op.as_slice(), b"scn" | b"SCN") && op.operands.iter().any(|o| o.as_name() == Some(n.as_slice())))
+                    });
+                    if !still && !out.patterns.iter().any(|(name, _)| name == n) {
+                        pat.remove(n);
+                    }
+                }
+                for (n, r) in &out.patterns {
+                    pat.set(n.clone(), Object::Ref(*r));
+                }
+                if pat.is_empty() {
+                    res.remove(b"Pattern");
+                } else {
+                    res.set(b"Pattern".to_vec(), Object::Dict(pat));
+                }
             }
             let (_, cleaned_data) = page_streams(
                 doc,
@@ -565,6 +591,16 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
     }
     if residue > 0 {
         return Err(RedactError::Residue(residue));
+    }
+    // Metadata, bookmarks, attachments and private data can still hold the redacted words after
+    // page content is cleared. Scrub those categories here (Remove Hidden / Sanitize also cover
+    // them); ignore "nothing to remove" so a clean document still applies.
+    match sanitize::remove_hidden(
+        doc,
+        &[sanitize::Hidden::Metadata, sanitize::Hidden::Attachments, sanitize::Hidden::Bookmarks, sanitize::Hidden::PrivateData],
+    ) {
+        Ok(_) | Err(RedactError::NothingToApply) => {}
+        Err(e) => return Err(e),
     }
     // The previous revision still holds the removed content: the next save must rewrite.
     doc.require_full_save();

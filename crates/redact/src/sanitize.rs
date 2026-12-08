@@ -313,6 +313,7 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
         .collect();
     for p in pdfcraft_model::pages(doc) {
         let list = annots_of(doc, &p.dict);
+        let before_refs: Vec<Option<ObjRef>> = list.iter().map(Object::as_ref).collect();
         let mut kept = Vec::new();
         for a in list {
             let Some(r) = a.as_ref() else {
@@ -335,19 +336,30 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
         let private = which.contains(&Hidden::PrivateData);
         let metadata = which.contains(&Hidden::Metadata);
         let actions = which.contains(&Hidden::LinksActionsScripts);
+        let page = doc.get(p.obj).as_dict().cloned().unwrap_or_default();
+        let annots_changed = kept.iter().map(Object::as_ref).ne(before_refs) || (kept.is_empty() && page.contains(b"Annots"));
+        let strip_private = private && page.contains(b"PieceInfo");
+        let strip_metadata = metadata && page.contains(b"Metadata");
+        let strip_actions = actions && page.contains(b"AA");
+        // Skip no-op rewrites: Apply Redaction chains this path and must not touch every page.
+        if !annots_changed && !strip_private && !strip_metadata && !strip_actions {
+            continue;
+        }
         doc.update_dict(p.obj, |d| {
-            if kept.is_empty() {
-                d.remove(b"Annots");
-            } else {
-                d.set(b"Annots".to_vec(), Object::Array(kept));
+            if annots_changed {
+                if kept.is_empty() {
+                    d.remove(b"Annots");
+                } else {
+                    d.set(b"Annots".to_vec(), Object::Array(kept));
+                }
             }
-            if private {
+            if strip_private {
                 d.remove(b"PieceInfo");
             }
-            if metadata {
+            if strip_metadata {
                 d.remove(b"Metadata");
             }
-            if actions {
+            if strip_actions {
                 d.remove(b"AA");
             }
         })?;

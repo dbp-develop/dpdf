@@ -889,6 +889,13 @@ impl Automation {
         Ok(doc)
     }
 
+    /// The document, if assistive extraction is allowed (Table 22 bit 5 or bit 10).
+    fn doc_for_accessibility(&self, a: &Args) -> Result<&Document> {
+        let doc = self.doc(a)?;
+        doc.check_accessibility_extraction().map_err(failed)?;
+        Ok(doc)
+    }
+
     fn doc_open(&mut self, a: &Args) -> Result<Value> {
         let path = self.resolve(a.str("path")?, false)?;
         let bytes = std::fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
@@ -1822,7 +1829,8 @@ impl Automation {
     }
 
     fn page_render(&mut self, a: &Args) -> Result<Content> {
-        let id = self.doc(a)?.id;
+        // Same gate as doc_export_images: page pixels are an extraction when copy is forbidden.
+        let id = self.doc_to_copy(a)?.id;
         let page = self.page(a)?;
         let dpi = a.opt_num("dpi")?.unwrap_or(DEFAULT_DPI);
         if !(1.0..=MAX_DPI).contains(&dpi) {
@@ -1860,13 +1868,16 @@ impl Automation {
     /// per point (1.0 = 72 dpi). For an embedder that paints the result straight onto a canvas:
     /// the `page_render` tool only returns PNG, and encoding one to decode it again is wasted
     /// work on every scroll. It uses the same renderer, and the same per-document cache, as
-    /// `page_render`.
+    /// `page_render`. Refuses when the document forbids copying (Table 22 bit 5), like
+    /// `page_render` and `doc_export_images`.
     pub fn render_pixels(&mut self, doc: u64, page: usize, scale: f32) -> Result<(u32, u32, pdfcraft_render::Pixels)> {
         if !(scale.is_finite() && scale > 0.0 && scale <= (MAX_DPI / 72.0) as f32) {
             return Err(ToolError::InvalidArgs(format!("scale must be between 0 and {}", MAX_DPI / 72.0)));
         }
         let id = DocId(doc);
-        let n = self.session.get(id).ok_or_else(|| failed(format!("no open document with id {doc} (see doc_list)")))?.info.pages.len();
+        let document = self.session.get(id).ok_or_else(|| failed(format!("no open document with id {doc} (see doc_list)")))?;
+        document.check_copying().map_err(failed)?;
+        let n = document.info.pages.len();
         if page < 1 || page > n {
             return Err(ToolError::InvalidArgs(format!("page {page} is out of range: the document has {n} pages")));
         }
@@ -1981,6 +1992,9 @@ impl Automation {
 
     fn text_find_with(&mut self, a: &Args, extract: &mut impl FnMut(&Arc<Vec<u8>>, Option<Arc<str>>, &[usize]) -> PageTexts) -> Result<Value> {
         let doc = self.doc(a)?;
+        // Search itself is allowed when copying is off (locations and counts); the matched
+        // characters are not — that would be extraction through the find tool.
+        let withhold_text = !doc.allows_copying();
         let (id, n) = (doc.id, doc.info.pages.len());
         let query = a.str("query")?;
         let limit = usize::try_from(a.opt_int("limit")?.unwrap_or(500).max(1)).unwrap_or(usize::MAX);
@@ -2022,7 +2036,8 @@ impl Automation {
                         next = Some(json!({ "start_page": p + 1, "skip": k }));
                         break 'search;
                     }
-                    matches.push(json!({ "page": p + 1, "text": text.text_of(r.clone()), "rects": text.line_rects(r) }));
+                    let hit_text = if withhold_text { String::new() } else { text.text_of(r.clone()) };
+                    matches.push(json!({ "page": p + 1, "text": hit_text, "rects": text.line_rects(r) }));
                 }
             }
             first = end;
