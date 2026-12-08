@@ -62,6 +62,26 @@ struct Gs {
     stroke_pattern_name: Option<Vec<u8>>,
 }
 
+/// Pattern colour inherited by a nested form XObject (ISO 32000 form execution).
+#[derive(Clone, Default)]
+struct InheritedPaint {
+    fill_pattern: bool,
+    stroke_pattern: bool,
+    fill_pattern_name: Option<Vec<u8>>,
+    stroke_pattern_name: Option<Vec<u8>>,
+}
+
+impl InheritedPaint {
+    fn from_gs(gs: &Gs) -> Self {
+        Self {
+            fill_pattern: gs.fill_pattern,
+            stroke_pattern: gs.stroke_pattern,
+            fill_pattern_name: gs.fill_pattern_name.clone(),
+            stroke_pattern_name: gs.stroke_pattern_name.clone(),
+        }
+    }
+}
+
 /// What processing a scope produced.
 #[derive(Default)]
 pub(crate) struct Output {
@@ -301,6 +321,16 @@ fn content_uses_named_resource(
     Some(false)
 }
 
+/// Pattern colour / text-render state tracked while scanning whether content still paints a name.
+#[derive(Clone, Default)]
+struct PatternScan {
+    fill_pattern: bool,
+    stroke_pattern: bool,
+    fill_name: Option<Vec<u8>>,
+    stroke_name: Option<Vec<u8>>,
+    render_mode: i64,
+}
+
 fn content_uses_pattern(
     doc: &Document,
     content: &[Vec<u8>],
@@ -309,53 +339,67 @@ fn content_uses_pattern(
     depth: usize,
     seen: &mut HashSet<ObjRef>,
 ) -> Option<bool> {
+    content_uses_pattern_state(doc, content, resources, name, depth, seen, PatternScan::default())
+}
+
+fn content_uses_pattern_state(
+    doc: &Document,
+    content: &[Vec<u8>],
+    resources: &Dict,
+    name: &[u8],
+    depth: usize,
+    seen: &mut HashSet<ObjRef>,
+    mut gs: PatternScan,
+) -> Option<bool> {
     let joined = Pieces::join(content);
     let ops = joined.parse().ops;
     let color_spaces = res_dict(doc, resources, b"ColorSpace");
     let xo = res_dict(doc, resources, b"XObject");
-    let mut fill_pattern = false;
-    let mut stroke_pattern = false;
-    let mut fill_name: Option<Vec<u8>> = None;
-    let mut stroke_name: Option<Vec<u8>> = None;
-    let mut render_mode = 0i64;
+    let mut stack: Vec<PatternScan> = Vec::new();
     for op in &ops {
         match op.op.as_slice() {
+            b"q" => stack.push(gs.clone()),
+            b"Q" => {
+                if let Some(prev) = stack.pop() {
+                    gs = prev;
+                }
+            }
             b"CS" | b"cs" => {
                 let pattern = is_pattern_color_space(doc, op, &color_spaces);
                 if op.is("CS") {
-                    stroke_pattern = pattern;
+                    gs.stroke_pattern = pattern;
                     if !pattern {
-                        stroke_name = None;
+                        gs.stroke_name = None;
                     }
                 } else {
-                    fill_pattern = pattern;
+                    gs.fill_pattern = pattern;
                     if !pattern {
-                        fill_name = None;
+                        gs.fill_name = None;
                     }
                 }
             }
             b"SCN" | b"scn" => {
                 let selected = op.operands.iter().rev().find_map(Object::as_name).map(|n| n.to_vec());
                 if op.is("SCN") {
-                    stroke_name = selected;
+                    gs.stroke_name = selected;
                 } else {
-                    fill_name = selected;
+                    gs.fill_name = selected;
                 }
             }
             b"G" | b"RG" | b"K" => {
-                stroke_pattern = false;
-                stroke_name = None;
+                gs.stroke_pattern = false;
+                gs.stroke_name = None;
             }
             b"g" | b"rg" | b"k" => {
-                fill_pattern = false;
-                fill_name = None;
+                gs.fill_pattern = false;
+                gs.fill_name = None;
             }
             b"Tr" => {
-                render_mode = op.num(0).unwrap_or(0.0) as i64;
+                gs.render_mode = op.num(0).unwrap_or(0.0) as i64;
             }
             b"Tj" | b"TJ" | b"'" | b"\"" => {
-                let fill = matches!(render_mode, 0 | 2 | 4 | 6);
-                let stroke = matches!(render_mode, 1 | 2 | 5 | 6);
+                let fill = matches!(gs.render_mode, 0 | 2 | 4 | 6);
+                let stroke = matches!(gs.render_mode, 1 | 2 | 5 | 6);
                 let paints_text = match op.op.as_slice() {
                     b"TJ" => op
                         .operands
@@ -365,20 +409,20 @@ fn content_uses_pattern(
                     _ => op.operands.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty())),
                 };
                 if paints_text
-                    && ((fill && fill_pattern && fill_name.as_deref() == Some(name))
-                        || (stroke && stroke_pattern && stroke_name.as_deref() == Some(name)))
+                    && ((fill && gs.fill_pattern && gs.fill_name.as_deref() == Some(name))
+                        || (stroke && gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)))
                 {
                     return Some(true);
                 }
             }
-            b"S" | b"s" if stroke_pattern && stroke_name.as_deref() == Some(name) => {
+            b"S" | b"s" if gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name) => {
                 return Some(true);
             }
-            b"f" | b"F" | b"f*" if fill_pattern && fill_name.as_deref() == Some(name) => {
+            b"f" | b"F" | b"f*" if gs.fill_pattern && gs.fill_name.as_deref() == Some(name) => {
                 return Some(true);
             }
             b"B" | b"B*" | b"b" | b"b*"
-                if (fill_pattern && fill_name.as_deref() == Some(name)) || (stroke_pattern && stroke_name.as_deref() == Some(name)) =>
+                if (gs.fill_pattern && gs.fill_name.as_deref() == Some(name)) || (gs.stroke_pattern && gs.stroke_name.as_deref() == Some(name)) =>
             {
                 return Some(true);
             }
@@ -387,14 +431,17 @@ fn content_uses_pattern(
                 let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
                 let obj = doc.get(r);
                 let Object::Stream(s) = &*obj else { continue };
-                if s.dict.name(b"Subtype") != Some(b"Form") || s.dict.contains(b"Resources") || !seen.insert(r) {
+                if s.dict.name(b"Subtype") != Some(b"Form") || !seen.insert(r) {
                     continue;
                 }
                 if depth >= MAX_DEPTH {
                     return None;
                 }
                 let Ok(data) = s.decoded() else { return None };
-                match content_uses_pattern(doc, std::slice::from_ref(&data), resources, name, depth + 1, seen) {
+                // Forms inherit the caller's Pattern colour (ISO 32000); resolve names against the
+                // form's own /Resources when present, else the caller's.
+                let form_res = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_else(|| resources.clone());
+                match content_uses_pattern_state(doc, std::slice::from_ref(&data), &form_res, name, depth + 1, seen, gs.clone()) {
                     Some(false) => {}
                     other => return other,
                 }
@@ -817,6 +864,17 @@ struct Glyph {
 
 /// Process a scope's content streams (state flows from one stream to the next).
 pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<u8>], resources: &Dict, ctm: Matrix) -> Output {
+    process_with_paint(doc, scope, streams, resources, ctm, InheritedPaint::default())
+}
+
+fn process_with_paint(
+    doc: &mut Document,
+    scope: &mut Scope<'_>,
+    streams: &[Vec<u8>],
+    resources: &Dict,
+    ctm: Matrix,
+    inherit: InheritedPaint,
+) -> Output {
     let mut out = Output::default();
     let fallback = Rc::new(Metrics::fallback());
     let mut gs = Gs {
@@ -830,10 +888,10 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
         scale: 1.0,
         leading: 0.0,
         rise: 0.0,
-        fill_pattern: false,
-        stroke_pattern: false,
-        fill_pattern_name: None,
-        stroke_pattern_name: None,
+        fill_pattern: inherit.fill_pattern,
+        stroke_pattern: inherit.stroke_pattern,
+        fill_pattern_name: inherit.fill_pattern_name,
+        stroke_pattern_name: inherit.stroke_pattern_name,
     };
     let mut stack: Vec<Gs> = Vec::new();
     let (mut tm, mut tlm) = (Matrix::IDENTITY, Matrix::IDENTITY);
@@ -861,10 +919,29 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
     let original = parsed.ops.clone();
     if !scope.hidden_layers.is_empty() {
         let props = res_dict(doc, resources, b"Properties");
-        let (kept, removed) = strip_hidden_layers(doc, scope, parsed.ops, &props);
+        let (kept, removed, stripped_shadings) = strip_hidden_layers(doc, scope, parsed.ops, &props);
         parsed.ops = kept;
         if removed > 0 {
             scope.layer_blocks += removed;
+            forced_change = true;
+        }
+        // Ops under a hidden layer never reach the `sh` handler, so doom those shading resources
+        // here when surviving content no longer paints them.
+        for name in stripped_shadings {
+            let still_used = parsed.ops.iter().any(|op| op.is("sh") && op.name(0) == Some(name.as_slice()));
+            if still_used {
+                continue;
+            }
+            let Some(entry) = shadings.get(&name).cloned() else { continue };
+            if scope.mode == Mode::Verify {
+                out.residue += 1;
+                continue;
+            }
+            doom_paint_value(doc, &entry, &mut out.doomed);
+            shadings.remove(&name);
+            if !out.replaced_shadings.iter().any(|n| n == &name) {
+                out.replaced_shadings.push(name);
+            }
             forced_change = true;
         }
     }
@@ -1415,12 +1492,18 @@ fn xobject(
             let res = own.clone().unwrap_or_else(|| resources.clone());
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
-            let inner = process(doc, scope, std::slice::from_ref(&data), &res, fctm);
+            // Forms inherit the caller's Pattern colour (ISO 32000 §8.10); tiling patterns do not.
+            let inner = process_with_paint(doc, scope, std::slice::from_ref(&data), &res, fctm, InheritedPaint::from_gs(gs));
             scope.depth -= 1;
             scope.fonts = saved_fonts;
             out.residue += inner.residue;
             out.vertical |= inner.vertical;
             out.doomed.extend_from_slice(&inner.doomed);
+            // Pattern/shading rewrites inside the form must also update the caller's resource
+            // dict when the form inherited (or shared) those entries.
+            out.patterns.extend(inner.patterns.iter().cloned());
+            out.replaced_patterns.extend(inner.replaced_patterns.iter().cloned());
+            out.replaced_shadings.extend(inner.replaced_shadings.iter().cloned());
             out.retired_properties.extend(inner.retired_properties);
             out.tag_changes.extend(inner.tag_changes);
             out.error = inner.error.or(out.error.take());
@@ -1521,10 +1604,10 @@ pub(crate) fn install_patterns(
     resources: &Dict,
     content: &[Vec<u8>],
 ) -> Result<(), CosError> {
-    let xo = res_dict(doc, resources, b"XObject");
     for n in replaced {
         let replacement = patterns.iter().find(|(name, _)| name == n).map(|(_, r)| *r);
-        let used = content_uses_pattern(doc, content, &xo, n, 0, &mut HashSet::new());
+        // Full `/Resources` (not only `/XObject`): named ColorSpace and Form lookups need it.
+        let used = content_uses_pattern(doc, content, resources, n, 0, &mut HashSet::new());
         let Some(replacement) = replacement else {
             pat.remove(n);
             continue;
@@ -1770,11 +1853,12 @@ fn doom_pattern_entry(
 
 /// Remove marked-content blocks of hidden layers (`/OC /name BDC … EMC`, nested blocks
 /// included). Returns the remaining operators and how many blocks went.
-fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &Dict) -> (Vec<Op>, usize) {
+fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &Dict) -> (Vec<Op>, usize, Vec<Vec<u8>>) {
     let mut out = Vec::with_capacity(ops.len());
     // For each open marked-content block: does it hide its contents?
     let mut stack: Vec<bool> = Vec::new();
     let mut removed = 0;
+    let mut stripped_shadings = Vec::new();
     for op in ops {
         let hidden_now = stack.last().copied().unwrap_or(false);
         match op.op.as_slice() {
@@ -1801,11 +1885,18 @@ fn strip_hidden_layers(doc: &Document, scope: &Scope<'_>, ops: Vec<Op>, props: &
                 }
             }
             _ => {
-                if !hidden_now {
+                if hidden_now {
+                    if op.is("sh")
+                        && let Some(name) = op.name(0)
+                        && !stripped_shadings.iter().any(|n| n == name)
+                    {
+                        stripped_shadings.push(name.to_vec());
+                    }
+                } else {
                     out.push(op);
                 }
             }
         }
     }
-    (out, removed)
+    (out, removed, stripped_shadings)
 }

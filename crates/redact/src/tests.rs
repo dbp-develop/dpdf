@@ -404,6 +404,68 @@ fn doomed_pattern_type_2_is_unlinked_despite_lingering_scn() {
     assert!(res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))));
 }
 
+/// ISO 32000: a form inherits the caller's graphics state, including Pattern colour. Selecting a
+/// pattern on the page and painting only inside the form must still rewrite/doom that pattern.
+#[test]
+fn form_inherits_page_pattern_colour_under_a_mark() {
+    let func = stream("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [1] /BitsPerSample 8", b"SECRETFORMPAT!!");
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300]", b"0 0 300 300 re f");
+    let mut doc = one_page(
+        b"/Pattern cs /P1 scn /Fm1 Do",
+        "/Pattern << /P1 7 0 R >> /XObject << /Fm1 8 0 R >>",
+        vec![b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Function 9 0 R >> >>".to_vec(), form, func],
+    );
+    assert!(under(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]]) >= 1, "verify must count inherited pattern paint in the form");
+    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 300.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETFORMPAT!!".len()).any(|w| w == b"SECRETFORMPAT!!"), "inherited form pattern samples survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    assert!(res.get(b"Pattern").is_none_or(|p| saved.resolve(p).as_dict().is_none_or(|d| !d.contains(b"P1"))));
+}
+
+/// A cleaned tiling pattern still painted after `Q` restores Pattern colour must stay linked.
+#[test]
+fn tiling_pattern_restored_by_q_stays_linked_after_rewrite() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETQRESTORE) Tj ET",
+    );
+    // Colour is selected, cleared inside `q…Q`, then restored so the page-size fill still paints
+    // with the pattern. A partial mark rewrites the cell; the clipped fill must keep `/P1`.
+    let mut doc = one_page(b"/Pattern cs /P1 scn q 0 g Q 0 0 300 300 re f", "/Pattern << /P1 7 0 R >>", vec![pattern]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 40.0, 40.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETQRESTORE".len()).any(|w| w == b"SECRETQRESTORE"), "pattern cell text survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_some_and(|d| d.contains(b"P1")), "cleaned pattern restored by Q was dropped: {pat:?}");
+}
+
+/// Named `/ColorSpace` resources must be visible to `install_patterns` usage checks.
+#[test]
+fn cleaned_tiling_pattern_via_named_colorspace_stays_linked() {
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETNCSKEEP!!) Tj ET",
+    );
+    let mut doc = one_page(b"/CS1 cs /P1 scn 0 0 300 300 re f", "/ColorSpace << /CS1 /Pattern >> /Pattern << /P1 7 0 R >>", vec![pattern]);
+    mark(&mut doc, 0, &[[0.0, 0.0, 40.0, 40.0]], "");
+    apply(&mut doc, None).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!bytes.windows(b"SECRETNCSKEEP!!".len()).any(|w| w == b"SECRETNCSKEEP!!"), "pattern cell text survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_some_and(|d| d.contains(b"P1")), "cleaned pattern via named ColorSpace was dropped: {pat:?}");
+}
+
 /// A shading painted only inside a form XObject must be unlinked from that form's `/Resources`.
 #[test]
 fn form_shading_under_a_mark_does_not_survive_in_form_resources() {
@@ -713,7 +775,13 @@ fn sanitizing_hidden_information_keeps_visible_shadings() {
     assert!(done.iter().any(|(h, n)| *h == Hidden::HiddenText && *n > 0), "{done:?}");
     let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
     assert!(bytes.windows(4).any(|w| w == b"/Vis"), "visible shading resource was removed");
-    assert!(!bytes.windows(6).any(|w| w == b"/Hidden"), "hidden-layer shading resource survived");
+    assert!(!bytes.windows(7).any(|w| w == b"/Hidden"), "hidden-layer shading resource survived");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let shading = res.get(b"Shading").and_then(|s| saved.resolve(s).as_dict().cloned()).unwrap_or_default();
+    assert!(shading.contains(b"Vis"), "visible shading entry missing: {shading:?}");
+    assert!(!shading.contains(b"Hidden"), "hidden-layer shading entry survived in /Resources: {shading:?}");
 }
 
 #[test]

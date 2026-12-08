@@ -188,7 +188,13 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
             new_list[i] = Object::Ref(doc.add(Object::Stream(pdfcraft_cos::Stream::flate(dict, &bytes))));
             changed = true;
         }
-        if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
+        if changed
+            || !out.xobjects.is_empty()
+            || !out.replaced.is_empty()
+            || !out.replaced_shadings.is_empty()
+            || !out.replaced_patterns.is_empty()
+            || !out.patterns.is_empty()
+        {
             // Pin inherited resources before replacing them. When no page still inherits the
             // original holder, retiring it also retires descriptions no longer used anywhere.
             crate::localize_resources(doc, &[pi])?;
@@ -205,6 +211,24 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
                     xo.set(n.clone(), Object::Ref(*r));
                 }
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
+            }
+            if !out.patterns.is_empty() || !out.replaced_patterns.is_empty() {
+                let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                crate::interp::install_patterns(doc, &mut pat, &out.patterns, &out.replaced_patterns, &res, &page_content)?;
+                if pat.is_empty() {
+                    res.remove(b"Pattern");
+                } else {
+                    res.set(b"Pattern".to_vec(), Object::Dict(pat));
+                }
+            }
+            if !out.replaced_shadings.is_empty() {
+                let mut sh = res.get(b"Shading").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
+                crate::interp::install_shadings(&mut sh, &out.replaced_shadings);
+                if sh.is_empty() {
+                    res.remove(b"Shading");
+                } else {
+                    res.set(b"Shading".to_vec(), Object::Dict(sh));
+                }
             }
             retired_properties.extend(crate::interp::prune_properties(doc, &mut res, &page_content)?);
             doc.update_dict(page.obj, |d| {
