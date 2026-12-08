@@ -798,6 +798,85 @@ fn sanitizing_hidden_layers_dooms_inherited_form_pattern_paint() {
     assert!(pat.as_ref().is_none_or(|d| !d.contains(b"P1")), "inherited hidden-layer Pattern entry survived: {pat:?}");
 }
 
+/// Form stripping inherited Pattern paint under a hidden OC must not doom/unlink the caller
+/// pattern while the page (or another visible Do) still paints it (Bugbot r4849036862).
+#[test]
+fn hidden_form_inherited_strip_keeps_visibly_used_caller_pattern() {
+    use crate::sanitize::{Hidden, remove_hidden};
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SAFEVISIBLECALLER) Tj ET",
+    );
+    // Form: inherited colour only inside hidden OC. Page also paints the same Pattern visibly.
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"/OC /L1 BDC 0 0 100 100 re f EMC");
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /L1 7 0 R >> /Pattern << /P1 8 0 R >> /XObject << /Fm1 9 0 R >> >> >>".to_vec(),
+        stream("", b"/Pattern cs /P1 scn /Fm1 Do 200 200 80 80 re f"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /OCG /Name (Secret layer) >>".to_vec(),
+        pattern,
+        form,
+    ]);
+    remove_hidden(&mut doc, &[Hidden::HiddenLayers]).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        bytes.windows(b"SAFEVISIBLECALLER".len()).any(|w| w == b"SAFEVISIBLECALLER"),
+        "caller Pattern unlinked while page still paints it after form hidden-strip"
+    );
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_some_and(|d| d.contains(b"P1")), "caller /P1 dropped despite visible page paint: {pat:?}");
+}
+
+/// Form-local `/P1` paint must not make `still_named` skip dooming a distinct inherited caller
+/// `/P1` that only painted under a hidden OC (Bugbot r4849036853).
+#[test]
+fn form_local_same_name_does_not_hide_inherited_hidden_pattern_doom() {
+    use crate::sanitize::{Hidden, remove_hidden};
+    let page_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SECRETHIDCALLERP) Tj ET",
+    );
+    let form_pat = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 50] /XStep 100 /YStep 50 /Resources << /Font << /F1 5 0 R >> >>",
+        b"BT /F1 10 Tf 10 10 Td (SAFEFORMLOCALHID) Tj ET",
+    );
+    // Inherited paint only under hidden OC; visible local /P1 must not block caller doom.
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Pattern << /P1 10 0 R >> /Properties << /L1 7 0 R >> >>",
+        b"/OC /L1 BDC 0 0 100 100 re f EMC /Pattern cs /P1 scn 200 200 50 50 re f",
+    );
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Pattern << /P1 8 0 R >> /XObject << /Fm1 9 0 R >> >> >>".to_vec(),
+        stream("", b"/Pattern cs /P1 scn /Fm1 Do"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /OCG /Name (Secret layer) >>".to_vec(),
+        page_pat,
+        form,
+        form_pat,
+    ]);
+    remove_hidden(&mut doc, &[Hidden::HiddenLayers]).unwrap();
+    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(
+        !bytes.windows(b"SECRETHIDCALLERP".len()).any(|w| w == b"SECRETHIDCALLERP"),
+        "caller Pattern survived behind form-local same-name still_named"
+    );
+    assert!(bytes.windows(b"SAFEFORMLOCALHID".len()).any(|w| w == b"SAFEFORMLOCALHID"), "form-local Pattern was wrongly unlinked");
+    let saved = Document::open(Arc::new(bytes)).unwrap();
+    let page = pdfcraft_model::pages(&saved).swap_remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let pat = res.get(b"Pattern").and_then(|p| saved.resolve(p).as_dict().cloned());
+    assert!(pat.as_ref().is_none_or(|d| !d.contains(b"P1")), "caller /P1 kept via form-local name shadow: {pat:?}");
+}
+
 /// Hidden-layer sanitize must doom Pattern paint under an off OC, not only `sh` shadings.
 #[test]
 fn sanitizing_hidden_layers_dooms_pattern_paint() {

@@ -426,7 +426,8 @@ pub fn apply(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Reda
                 let mut pat = res.get(b"Pattern").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
                 // Doomed patterns (no cleaned replacement) must drop even when scn/SCN remains.
                 let replacements: Vec<(Vec<u8>, pdfcraft_cos::ObjRef)> = out.patterns.iter().map(|p| (p.name.clone(), p.obj)).collect();
-                interp::install_patterns(doc, &mut pat, &replacements, &out.replaced_patterns, &res, &page_content)?;
+                let removed = interp::install_patterns(doc, &mut pat, &replacements, &out.replaced_patterns, &res, &page_content)?;
+                interp::commit_candidate_pattern_dooms(doc, &out.candidate_pattern_dooms, &removed, &mut doomed_xobjects);
                 if pat.is_empty() {
                     res.remove(b"Pattern");
                 } else {
