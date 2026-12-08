@@ -1,6 +1,7 @@
 # Where PdfCraft falls short of Acrobat Pro
 
 > **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 8: confined LibreOffice sidecar + scrubbed ZIP Office packages; legacy OLE not converted) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (gap 3: keep MCID tags on paragraph rewrite; sibling subset font reuse; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-15 · **Last updated:** 2026-10-15 · **Change:** minor (gap 12: reading order is scored, not just word F1) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-14 · **Last updated:** 2026-10-14 · **Change:** minor (M1: raw-deflate fallback preserves decoding-limit errors; estimates unchanged) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 > **Last reviewed:** 2026-10-12 · **Last updated:** 2026-10-13 · **Change:** minor (gap 14: Vietnamese catalog shipped; Hindi/Indonesian/Korean and Arabic RTL remain) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
@@ -98,13 +99,19 @@ update the numbers.
   semantic grouping on every untagged PDF remain open. Replacing one line or paragraph no longer
   removes a distinct neighbour whose glyph box overlaps (#1316); a second drawing on the same
   baseline is still replaced. Estimates are unchanged.
+- **Progress (2026-12-09):** paragraph rewrite keeps structure tags when the producer wrapped only
+  the show operators in `/P << /MCID n >> BDC … EMC` inside `BT` (`edit.keep-tags-on-edit` →
+  partial): the replacement is re-wrapped, emptied shells are dropped, and ActualText on those
+  tags is refreshed. Sibling same-face subsets on the page complete missing glyphs before
+  Helvetica. Remaining: full structure-tree fidelity, nested non-structure markers, mixed
+  multi-MCID paragraphs, CJK/RTL depth, rotated text tooling, vectors. Estimates unchanged.
 
 - **Missing:** robust in-place editing of text PdfCraft didn't write: subset fonts without the
-  needed glyphs, CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
-  structure tags, find and replace in edit mode; vector and object editing; arrange and align.
-- **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
-  `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
-  `edit.vector-edit`, `edit.edit-object-tool` are planned. Users:
+  needed glyphs, CJK and right-to-left text, rotated text, lists, superscript/subscript, full
+  structure-tree fidelity when editing, find and replace in edit mode; vector and object editing; arrange and align.
+- **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted; MCID kept on
+  common rewrite shapes); `edit.keep-tags-on-edit` is partial; `edit.rtl-cjk-editing` is partial;
+  `edit.rotated-text-editing`, `edit.vector-edit`, `edit.edit-object-tool` are planned. Users:
   [#766](https://github.com/storytold/pdfcraft/issues/766) (editing Arabic text),
   [#844](https://github.com/storytold/pdfcraft/issues/844) (several elements now move together on
   one page, not across pages),

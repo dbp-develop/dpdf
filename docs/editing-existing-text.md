@@ -81,10 +81,15 @@ merge into multi-line paragraphs, and words split at gaps of 0.6 em or more.
 Explicit marked paragraph/heading scopes prevent unrelated tagged regions from merging.
 Compatible geometry groups untagged content, including runs split across content streams
 or equivalent graphics transforms. Geometry cannot infer author intent in every untagged
-PDF. Semantic structure-tree preservation, legacy Type 1/Type 3 inline font preview,
-font collections/variable-font instances, mixed-font/style contextual runs and complete rotated
-layout fidelity still need broader coverage. Do not interpret the passing real-file checks
-as a guarantee for every PDF.
+PDF. When a producer wraps only the show operators in `/P << /MCID n >> BDC … EMC` inside
+`BT`, a paragraph rewrite re-emits that structure tag around the new drawing and drops the
+emptied shell, so the replacement stays tagged; ActualText on the tag is refreshed to the
+new wording. Tags that already wrap `BT` keep a single MCID. Sibling subsets of the same
+face on the page complete missing glyphs before Helvetica is substituted. Full structure-tree
+fidelity after every edit path, nested non-structure markers, mixed multi-MCID paragraphs,
+legacy Type 1/Type 3 inline font preview, font collections/variable-font instances,
+mixed-font/style contextual runs and complete rotated layout fidelity still need broader
+coverage. Do not interpret the passing real-file checks as a guarantee for every PDF.
 
 Private acceptance tests are opt-in and keep inputs unmodified. They exercise actual Chinese
 keyboard insertion/deletion on all four pages, source-face/baseline checks and identical

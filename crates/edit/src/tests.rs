@@ -5218,3 +5218,441 @@ fn a_clipping_copy_on_the_same_baseline_is_refused() {
     assert!(matches!(&block, Err(EditError::Invalid(m)) if m.contains("clipping path")), "{block:?}");
     assert_eq!(text::text_lines(&doc, 0).unwrap().len(), 2, "refused means untouched");
 }
+
+/// Whether `needle` is drawn inside a marked-content sequence that carries `/MCID`.
+fn show_is_inside_mcid(doc: &Document, needle: &str) -> bool {
+    let joined = streams(doc, 0).join("\n");
+    let ops = pdfcraft_content::parse(joined.as_bytes()).ops;
+    let mut mcid_depth = 0i32;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut found = false;
+    for op in &ops {
+        match op.op.as_slice() {
+            b"BDC" => {
+                let has = match op.operands.get(1) {
+                    Some(Object::Dict(d)) => d.get(b"MCID").is_some(),
+                    Some(Object::Name(_)) => true, // named property lists are resolved elsewhere; treat as tagged
+                    _ => false,
+                };
+                if stack.len() < 256 {
+                    stack.push(has);
+                    if has {
+                        mcid_depth = mcid_depth.saturating_add(1);
+                    }
+                }
+            }
+            b"BMC" if stack.len() < 256 => stack.push(false),
+            b"EMC" if stack.pop() == Some(true) => {
+                mcid_depth = mcid_depth.saturating_sub(1);
+            }
+            b"BMC" | b"EMC" => {}
+            b"Tj" | b"'" | b"\"" => {
+                if let Some(s) = op.operands.last().and_then(Object::as_string)
+                    && s.to_text().contains(needle)
+                {
+                    found = mcid_depth > 0;
+                }
+            }
+            b"TJ" => {
+                if let Some(arr) = op.operands.first().and_then(Object::as_array) {
+                    let text: String = arr.iter().filter_map(Object::as_string).map(|s| s.to_text()).collect();
+                    if text.contains(needle) {
+                        found = mcid_depth > 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Producers wrap only the show operator in `/P << /MCID n >> BDC … EMC` inside `BT`. A paragraph
+/// rewrite used to land at `BT`, leave the MCID empty, and draw the new text untagged.
+#[test]
+fn rewriting_keeps_an_inline_mcid_around_the_new_text() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 >> BDC (Hello) Tj EMC ET");
+    assert!(show_is_inside_mcid(&doc, "Hello"), "fixture must start tagged");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited");
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "edited text must stay inside MCID: {joined}");
+    // The emptied inline shell must not linger as a second, empty MCID.
+    let opens = pdfcraft_content::parse(joined.as_bytes()).ops.iter().filter(|o| o.is("BDC")).count();
+    assert_eq!(opens, 1, "one structure tag, not an empty leftover: {joined}");
+}
+
+/// When the structure tag already wraps `BT`, the rewrite stays inside it (and may leave an empty
+/// text object). Re-wrapping must not invent a second MCID.
+#[test]
+fn rewriting_inside_an_outer_mcid_does_not_duplicate_the_tag() {
+    let mut doc = text_page("/P << /MCID 0 >> BDC BT /F1 12 Tf 72 700 Td (Hello) Tj ET EMC");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    let opens = pdfcraft_content::parse(joined.as_bytes()).ops.iter().filter(|o| o.is("BDC")).count();
+    assert_eq!(opens, 1, "still one MCID: {joined}");
+}
+
+/// A heading tag with ActualText is dropped with the show ops when ActualText was folded in;
+/// the rewrite must re-emit it and refresh ActualText to the new wording.
+#[test]
+fn rewriting_refreshes_actual_text_on_a_structure_tag() {
+    let mut doc = text_page("/H1 << /MCID 3 /ActualText (Hello) >> BDC BT /F1 12 Tf 72 700 Td (Hello) Tj ET EMC");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited heading"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    assert!(joined.contains("/MCID 3") && joined.contains("Edited heading"), "{joined}");
+}
+
+/// Two subsets of the same face on one page: editing a line whose subset lacks a letter that
+/// the sibling subset has must reuse that face, not substitute Helvetica.
+#[test]
+fn sibling_subset_completes_missing_glyphs_instead_of_helvetica() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F2 5 0 R /F3 6 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\nBT /F2 10 Tf 72 600 Td (ab) Tj ET\nendstream", "BT /F2 10 Tf 72 600 Td (ab) Tj ET".len()),
+        // Subset of Arial with a and b only (c width 0 → missing).
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 99 /Widths [500 520 0] /Encoding /WinAnsiEncoding >>"
+            .into(),
+        // Sibling subset of the same face with c.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 99 /LastChar 99 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    let edit = text::rewrite_block(&mut doc, 0, 0, Some("abc"), &Default::default()).unwrap();
+    assert_eq!(edit.substituted, None, "sibling subset must complete the glyph");
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(joined.contains("(c)") && joined.contains("/F3"), "sibling subset draws c: {joined}");
+    assert!(!joined.contains("Helvetica") && !joined.contains("/PCEd"), "must not substitute Helvetica: {joined}");
+    let block = &text::text_blocks(&doc, 0).unwrap()[0];
+    assert_eq!(block.text, "abc", "paragraph reuses sibling subset glyphs");
+    assert!(block.base_font.contains("Arial"), "kept the Arial face, got {}", block.base_font);
+}
+
+/// Two lines share one MCID but are separate paragraphs. Rewriting the first must not drop the
+/// shared BDC/EMC — the second line would lose its structure tag.
+#[test]
+fn rewriting_one_paragraph_keeps_a_shared_mcid_on_its_neighbour() {
+    // 80 pt baseline gap: too far to join into one paragraph (max ~2.5 × 12).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 >> BDC (Hello) Tj 0 -80 Td (World) Tj EMC ET");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert!(blocks.len() >= 2, "two paragraphs share one MCID: {blocks:?}");
+    let hello = blocks.iter().position(|b| b.text.contains("Hello")).unwrap();
+    text::rewrite_block(&mut doc, 0, hello, Some("Edited"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "World"), "neighbour must keep the shared MCID: {joined}");
+    assert!(joined.contains("/MCID 0"), "{joined}");
+}
+
+/// `/ActualText` on a named `/Properties` entry must be refreshed when the tag is re-wrapped,
+/// not left announcing the old wording.
+#[test]
+fn rewriting_refreshes_named_actual_text_properties() {
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited named"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    // Stale named ActualText would still win over the glyphs and read as "Hello".
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited named", "named ActualText refreshed: {joined}");
+    assert!(joined.contains("/ActualText"), "ActualText must be inlined onto the BDC: {joined}");
+}
+
+/// Numeric-only / empty show operators never paint, so they must not block rewrapping when
+/// ActualText already put the BDC/EMC in the drop set (same skip as interpret).
+#[test]
+fn empty_show_ops_do_not_block_structure_tag_rewrap() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td /P << /MCID 0 /ActualText (Hello) >> BDC (Hello) Tj [-500] TJ () Tj EMC ET");
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited empty"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "rewrap must still run despite empty shows: {joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited empty", "ActualText refreshed: {joined}");
+    assert!(joined.contains("/MCID 0"), "{joined}");
+}
+
+/// Helper: build a one-page PDF from indirect objects 1..N (catalog through page resources).
+fn pdf_from_objs(objs: &[String]) -> Document {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+/// A unique nested property chain past the node budget must fail closed (minimal MCID +
+/// refreshed ActualText), not walk without a cap. Shared-ref memo alone is not enough.
+#[test]
+fn stream_safe_dict_enforces_total_node_budget() {
+    // Contiguous chain object 7→8→9 ending in /Marker (within depth=8). Budget 8 aborts first.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 7 0 R >>".into(),
+        "<< /N 0 /X 8 0 R >>".into(),
+        "<< /N 1 /X 9 0 R >>".into(),
+        "<< /N 2 /Marker (deep-marker) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(8)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited budget"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited budget", "{joined}");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    // Without the budget the short chain inlines /Marker; fail-closed keeps it out.
+    assert!(!joined.contains("deep-marker"), "budget must abort before Marker: {joined}");
+    assert!(!joined.contains("/Bomb"), "hostile nest must not be inlined: {joined}");
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("expected inline dict, got {other:?}: {joined}"),
+    };
+    assert!(props.get(b"MCID").is_some(), "{joined}");
+    assert!(matches!(props.get(b"ActualText"), Some(Object::String(s)) if s.to_text().contains("Edited budget")), "{joined}");
+}
+
+/// Memo hits must charge the cloned subtree size. A wide fan-out of one shared leaf otherwise
+/// stays under a unique-object budget while exploding the inlined property list.
+#[test]
+fn stream_safe_dict_charges_memoized_clone_expansion() {
+    // Object 7 = leaf; object 8 = dict with 40 keys each pointing at 7. Budget 64 fails on clone cost.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let fan: String = (1..=40).map(|i| format!("/K{i} 7 0 R")).collect::<Vec<_>>().join(" ");
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 8 0 R >>".into(),
+        "<< /Mark (dag-leaf) >>".into(),
+        format!("<< {fan} >>"),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(64)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited clone"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited clone", "{joined}");
+    // Without clone-cost charging, /Bomb inlines with many dag-leaf copies; fail-closed drops it.
+    assert!(!joined.contains("dag-leaf"), "clone expansion must hit the budget: {joined}");
+    assert!(!joined.contains("/Bomb"), "{joined}");
+}
+
+/// A depth-truncated memo entry must not poison a later, shallower reference to the same object.
+#[test]
+fn stream_safe_memo_does_not_reuse_depth_truncated_results() {
+    // /A burns depth through nested dicts so S is first seen with depth 1 (resolves to Null);
+    // /Z then references S with depth left. Insertion order walks /A before /Z. S = object 8.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let deep = "<< /A1 << /A2 << /A3 << /A4 << /A5 << /A6 8 0 R >> >> >> >> >> >>";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        format!("<< /MCID 0 /ActualText (Hello) /A {deep} /Z 8 0 R >>"),
+        "<< /Skip (unused) >>".into(), // 7 — spacer so S is 8
+        "<< /Keep (kept-shallow) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    // Plenty of budget so only depth/memo behaviour is under test.
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(512)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited depth"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited depth", "{joined}");
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("expected inline dict, got {other:?}: {joined}"),
+    };
+    // Num-only memo would cache Null from the deep visit and drop /Keep on /Z.
+    assert!(
+        matches!(props.get(b"Z"), Some(Object::Dict(d)) if matches!(d.get(b"Keep"), Some(Object::String(s)) if s.to_text().contains("kept-shallow"))),
+        "shallow ref must not reuse depth-truncated memo: {joined}"
+    );
+}
+
+/// A cyclic property graph must stop at the first revisit of an object number. Depth-keyed memo
+/// alone cannot catch this (the recursive call always uses a smaller depth).
+#[test]
+fn stream_safe_dict_breaks_cycles_without_unrolling_depth() {
+    // Self-loop 7 → 7. Without a path-only visiting set, the cycle unrolls until depth=0 and
+    // `cycle-mark` is copied once per level.
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Bomb 7 0 R >>".into(),
+        "<< /To 7 0 R /Mark (cycle-mark) >>".into(),
+    ];
+    let mut doc = pdf_from_objs(&objs);
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(Some(512)));
+    let edited = text::rewrite_block(&mut doc, 0, 0, Some("Edited cycle"), &Default::default());
+    text::STREAM_SAFE_BUDGET_OVERRIDE.with(|c| c.set(None));
+    edited.unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited cycle", "{joined}");
+    let marks = joined.matches("cycle-mark").count();
+    assert_eq!(marks, 1, "cycle must not unroll into repeated marks: {joined}");
+}
+
+/// Inlining a named property list must deep-resolve nested refs (`/Alt`, …). Leaving `n 0 R`
+/// inside a content-stream BDC operand is invalid PDF.
+#[test]
+fn rewriting_inlines_nested_property_refs_into_the_stream() {
+    let content = "BT /F1 12 Tf 72 700 Td /P /MC0 BDC (Hello) Tj EMC ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /MCID 0 /ActualText (Hello) /Alt 7 0 R >>".into(),
+        "(alt description)".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    text::rewrite_block(&mut doc, 0, 0, Some("Edited nested"), &Default::default()).unwrap();
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(show_is_inside_mcid(&doc, "Edited"), "{joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "Edited nested", "{joined}");
+    // The BDC property list must carry a direct /Alt string, not an indirect reference.
+    let bdc = pdfcraft_content::parse(joined.as_bytes()).ops.into_iter().find(|o| o.is("BDC")).expect("BDC");
+    let props = match bdc.operands.get(1) {
+        Some(Object::Dict(d)) => d,
+        other => panic!("BDC must inline a dict, got {other:?}: {joined}"),
+    };
+    assert!(matches!(props.get(b"Alt"), Some(Object::String(s)) if s.to_text().contains("alt description")), "Alt inlined: {joined}");
+    assert!(!matches!(props.get(b"Alt"), Some(Object::Ref(_))), "no Ref in content-stream dict: {joined}");
+}
+
+/// Missing glyphs spread across several same-face subsets must still take the styled path
+/// (union coverage), not require one sibling that alone has every character.
+#[test]
+fn several_sibling_subsets_together_complete_missing_glyphs() {
+    let content = "BT /F2 10 Tf 72 600 Td (ab) Tj ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F2 5 0 R /F3 6 0 R /F4 7 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        // a,b only (c and d missing).
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 100 /Widths [500 520 0 0] /Encoding /WinAnsiEncoding >>"
+            .into(),
+        // Sibling with c only.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 99 /LastChar 99 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+        // Sibling with d only.
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 100 /LastChar 100 /Widths [500] /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    let edit = text::rewrite_block(&mut doc, 0, 0, Some("abcd"), &Default::default()).unwrap();
+    assert_eq!(edit.substituted, None, "union of siblings must complete without Helvetica");
+    let doc = reopen(&doc);
+    let joined = streams(&doc, 0).join("\n");
+    assert!(joined.contains("(c)") && joined.contains("(d)"), "both sibling glyphs drawn: {joined}");
+    assert!(joined.contains("/F3") && joined.contains("/F4"), "uses both siblings: {joined}");
+    assert!(!joined.contains("Helvetica") && !joined.contains("/PCEd"), "{joined}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "abcd");
+}

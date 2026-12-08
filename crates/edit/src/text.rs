@@ -10,7 +10,7 @@
 //! otherwise it is set in Helvetica (WinAnsi), and the result says the font was substituted.
 //! Reflowing a paragraph to a new width is not done here (see `edit.text-reflow`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pdfcraft_content::{Matrix, Op, Pieces, parse, serialize_ops};
@@ -1769,6 +1769,31 @@ fn source_program_completes(doc: &Document, fonts: &Dict, line: &TextLine, text:
     !missing.is_empty() && source_program(doc, fonts, &line.font).is_some_and(|bytes| pdfcraft_fonts::embedding::covers(&bytes, &missing))
 }
 
+/// Whether same-face resources on the page can show characters `line`'s subset lacks, together.
+/// Routes those rewrites through the styled path, which already picks a sibling per glyph.
+fn sibling_face_completes(doc: &Document, fonts: &Dict, line: &TextLine, text: &str) -> bool {
+    let Some(metrics) = fonts.get(line.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|f| Metrics::from_dict(doc, &f)) else {
+        return false;
+    };
+    let missing: String = text.chars().filter(|c| !c.is_whitespace() && !source_encodes(&metrics, &c.to_string())).collect();
+    if missing.is_empty() {
+        return false;
+    }
+    let key = pdfcraft_fonts::embedding::face_key(&line.base_font);
+    let siblings: Vec<Metrics> = fonts
+        .iter()
+        .filter(|(name, _)| *name != line.font.as_bytes())
+        .filter_map(|(_, font)| {
+            let resolved = doc.resolve(font);
+            let dict = resolved.as_dict()?;
+            let m = Metrics::from_dict(doc, dict);
+            (pdfcraft_fonts::embedding::face_key(&m.base_font) == key).then_some(m)
+        })
+        .take(256)
+        .collect();
+    !siblings.is_empty() && missing.chars().all(|c| siblings.iter().any(|m| source_encodes(m, &c.to_string())))
+}
+
 /// A subset may contain all the letters but no space glyph: producers use another subset
 /// or a positioning operator for spaces. Do the same instead of substituting the whole font.
 fn source_encodes(metrics: &Metrics, text: &str) -> bool {
@@ -1973,6 +1998,264 @@ fn font_size_before(ops: &[Op], at: usize) -> Option<f64> {
 /// (within the tolerance that joins showing operators onto one line). A neighbouring line can
 /// share box area when the leading is tighter than the font's ascent plus descent; its baseline
 /// is farther away, so it stays.
+/// Structure-tag names that define paragraph/heading scopes (same set as [`interpret`]).
+fn is_structure_tag(name: &[u8]) -> bool {
+    matches!(name, b"P" | b"H" | b"H1" | b"H2" | b"H3" | b"H4" | b"H5" | b"H6" | b"LI" | b"TD" | b"TH")
+}
+
+/// Index of the `EMC` that closes the `BMC`/`BDC` at `open`, or `None` if unbalanced or too deep.
+fn matching_emc(ops: &[Op], open: usize) -> Option<usize> {
+    if !matches!(ops.get(open).map(|o| o.op.as_slice()), Some(b"BMC" | b"BDC")) {
+        return None;
+    }
+    let mut depth = 1usize;
+    for (i, op) in ops.iter().enumerate().skip(open.saturating_add(1)).take(65_536) {
+        match op.op.as_slice() {
+            b"BMC" | b"BDC" => depth = depth.saturating_add(1),
+            b"EMC" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether any text-showing operator in `(open, close)` is kept (not in `drop`).
+/// Whether a text-showing operator paints glyphs. Matches [`interpret`]: empty strings and
+/// numeric-only `TJ` arrays advance the text matrix but never become editable runs, so they must
+/// not count as "kept" siblings that block structure-tag rewrapping.
+fn show_op_paints(op: &Op) -> bool {
+    let pieces = match op.op.as_slice() {
+        b"TJ" => op.operands.first().and_then(Object::as_array).map(Vec::as_slice).unwrap_or(&[]),
+        b"Tj" | b"'" | b"\"" => op.operands.last().map(std::slice::from_ref).unwrap_or(&[]),
+        _ => return false,
+    };
+    pieces.iter().any(|p| matches!(p, Object::String(s) if !s.bytes.is_empty()))
+}
+
+fn span_keeps_show_ops(ops: &[Op], open: usize, close: usize, drop: &std::collections::HashSet<usize>) -> bool {
+    let Some(start) = open.checked_add(1) else {
+        return false;
+    };
+    if start >= close || close > ops.len() {
+        return false;
+    }
+    ops.get(start..close).unwrap_or_default().iter().enumerate().any(|(offset, op)| {
+        let i = start.saturating_add(offset);
+        show_op_paints(op) && !drop.contains(&i)
+    })
+}
+
+/// When a rewrite would leave the paragraph's structure tag empty (the producer wrapped only the
+/// show operators inside `BT`, or ActualText already put the markers in the drop set), return the
+/// open marker so the rewrite can re-wrap and drop the emptied shell. `insert_at` is where the new
+/// operators are spliced. Shared tags that still wrap other text are left alone.
+pub(crate) fn structure_tag_to_rewrap(
+    ops: &[Op],
+    members: &[&TextLine],
+    drop: &std::collections::HashSet<usize>,
+    insert_at: usize,
+) -> Option<(Op, usize, usize)> {
+    let open = members.first().and_then(|line| line.scope)?;
+    if members.iter().any(|line| line.scope != Some(open)) {
+        return None;
+    }
+    let opener = ops.get(open)?;
+    if !matches!(opener.op.as_slice(), b"BMC" | b"BDC") || !opener.name(0).is_some_and(is_structure_tag) {
+        return None;
+    }
+    let close = matching_emc(ops, open)?;
+    // Markers already wrap the insert point and stay in the stream: leave them.
+    let markers_dropped = drop.contains(&open) || drop.contains(&close);
+    if !markers_dropped && insert_at > open {
+        return None;
+    }
+    // Another show operator in this span stays: dropping BDC/EMC would untag it.
+    if span_keeps_show_ops(ops, open, close, drop) {
+        return None;
+    }
+    Some((opener.clone(), open, close))
+}
+
+/// Resolve a BDC property list operand to its dictionary (inline, named `/Properties`, or
+/// indirect) without walking nested values.
+fn bdc_raw_dict(doc: &Document, properties: Option<&Dict>, operand: Option<&Object>) -> Option<Dict> {
+    match operand {
+        Some(Object::Dict(d)) => Some(d.clone()),
+        Some(Object::Name(n)) => properties.and_then(|p| p.get(n)).and_then(|o| doc.dict(o)),
+        Some(other) => doc.resolve(other).as_dict().cloned(),
+        None => None,
+    }
+}
+
+/// Cap on objects visited while inlining a BDC property list. Shared-ref DAGs are memoized, but
+/// a wide unique graph must still stop; exceeding this fails closed.
+const STREAM_SAFE_NODE_BUDGET: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the budget so a modest unique chain proves the cap without building a huge PDF.
+    pub(crate) static STREAM_SAFE_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn stream_safe_budget() -> usize {
+    #[cfg(test)]
+    {
+        if let Some(n) = STREAM_SAFE_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+            return n;
+        }
+    }
+    STREAM_SAFE_NODE_BUDGET
+}
+
+struct StreamSafeWalk {
+    /// Completed results keyed by (object number, remaining depth). Depth matters: a truncated
+    /// result at low depth must not be reused for a shallower reference to the same object.
+    memo: HashMap<(u32, u8), Object>,
+    /// Object numbers currently on the resolution stack. Keyed by number only so a cycle is
+    /// caught even when the recursive call uses a smaller remaining depth (memo keys would miss).
+    visiting: HashSet<u32>,
+    nodes: usize,
+    budget: usize,
+}
+
+fn charge_nodes(walk: &mut StreamSafeWalk, n: usize) -> Option<()> {
+    if n == 0 {
+        return Some(());
+    }
+    if walk.nodes.saturating_add(n) > walk.budget {
+        return None;
+    }
+    walk.nodes = walk.nodes.saturating_add(n);
+    Some(())
+}
+
+/// How many nodes a already-resolved stream-safe tree contributes when cloned into the output.
+/// Memo hits must pay this, or a shared DAG expands exponentially in the inlined dict.
+fn object_expand_cost(o: &Object) -> usize {
+    match o {
+        Object::Dict(d) => d.iter().take(256).fold(1usize, |n, (_, v)| n.saturating_add(object_expand_cost(v))),
+        Object::Array(a) => a.iter().take(256).fold(1usize, |n, v| n.saturating_add(object_expand_cost(v))),
+        _ => 1,
+    }
+}
+
+/// Inline a property dictionary for a content-stream BDC operand: follow nested refs, memoize
+/// shared ones at a given depth, charge clone expansion against the node budget, drop streams,
+/// and abort the whole walk when the budget is exceeded.
+fn stream_safe_dict(doc: &Document, dict: &Dict) -> Option<Dict> {
+    let mut walk = StreamSafeWalk { memo: HashMap::new(), visiting: HashSet::new(), nodes: 0, budget: stream_safe_budget() };
+    match stream_safe_object(doc, &Object::Dict(dict.clone()), 8, &mut walk)? {
+        Object::Dict(d) => Some(d),
+        _ => None,
+    }
+}
+
+fn stream_safe_object(doc: &Document, o: &Object, depth: u8, walk: &mut StreamSafeWalk) -> Option<Object> {
+    if depth == 0 {
+        return Some(Object::Null);
+    }
+    if let Object::Ref(r) = o {
+        let key = (r.num, depth);
+        if let Some(cached) = walk.memo.get(&key).cloned() {
+            // Cloning into the parent duplicates the whole subtree in the content stream.
+            charge_nodes(walk, object_expand_cost(&cached))?;
+            return Some(cached);
+        }
+        // Cycle: same object is already being resolved higher on the stack (any depth).
+        if walk.visiting.contains(&r.num) {
+            charge_nodes(walk, 1)?;
+            return Some(Object::Null);
+        }
+        charge_nodes(walk, 1)?;
+        walk.visiting.insert(r.num);
+        let resolved = match stream_safe_object(doc, &doc.get(*r), depth.saturating_sub(1), walk) {
+            Some(o) => o,
+            None => {
+                walk.visiting.remove(&r.num);
+                return None;
+            }
+        };
+        walk.visiting.remove(&r.num);
+        walk.memo.insert(key, resolved.clone());
+        return Some(resolved);
+    }
+    charge_nodes(walk, 1)?;
+    match o {
+        Object::Dict(d) => {
+            let mut out = Dict::new();
+            for (k, v) in d.iter().take(256) {
+                out.set(k.to_vec(), stream_safe_object(doc, v, depth.saturating_sub(1), walk)?);
+            }
+            Some(Object::Dict(out))
+        }
+        Object::Array(a) => {
+            let mut out = Vec::new();
+            for v in a.iter().take(256) {
+                out.push(stream_safe_object(doc, v, depth.saturating_sub(1), walk)?);
+            }
+            Some(Object::Array(out))
+        }
+        // Streams are not legal inside a content-stream property list.
+        Object::Stream(_) => Some(Object::Null),
+        other => Some(other.clone()),
+    }
+}
+
+/// Direct scalar `/MCID` only — used when a nested property graph exceeds the stream-safe budget.
+fn minimal_structure_props(raw: &Dict) -> Dict {
+    let mut out = Dict::new();
+    if let Some(mcid @ (Object::Int(_) | Object::Real(_))) = raw.get(b"MCID") {
+        out.set(b"MCID".to_vec(), mcid.clone());
+    }
+    out
+}
+
+/// Wrap rewritten paragraph operators in `tag` … `EMC`. Caps ActualText length like the reader.
+/// Named or indirect property lists that carry `/ActualText` are inlined with the new wording so
+/// assistive technology does not keep announcing the old text. Nested refs in that list are
+/// resolved first so the content stream stays valid; a hostile nested DAG fails closed to
+/// `/MCID` + refreshed `/ActualText` only.
+pub(crate) fn wrap_with_structure_tag(doc: &Document, properties: Option<&Dict>, block_ops: &mut Vec<Op>, mut tag: Op, actual_text: Option<&str>) {
+    if let Some(text) = actual_text.filter(|t| t.len() <= 4_000_000)
+        && let Some(raw) = bdc_raw_dict(doc, properties, tag.operands.get(1))
+        && raw.get(b"ActualText").is_some()
+    {
+        let mut props = stream_safe_dict(doc, &raw).unwrap_or_else(|| minimal_structure_props(&raw));
+        props.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
+        if let Some(slot) = tag.operands.get_mut(1) {
+            *slot = Object::Dict(props);
+        } else if tag.operands.len() < 8 {
+            tag.operands.push(Object::Dict(props));
+        }
+    }
+    block_ops.insert(0, tag);
+    block_ops.push(Op::new("EMC", vec![]));
+}
+
+/// Apply [`structure_tag_to_rewrap`] to `block_ops` / `drop` for a paragraph rewrite.
+#[allow(clippy::too_many_arguments)] // thin applicator over rewrite state, doc, and /Properties
+pub(crate) fn preserve_structure_tag(
+    doc: &Document,
+    properties: Option<&Dict>,
+    ops: &[Op],
+    members: &[&TextLine],
+    drop: &mut std::collections::HashSet<usize>,
+    insert_at: usize,
+    block_ops: &mut Vec<Op>,
+    actual_text: Option<&str>,
+) {
+    if let Some((tag, open, close)) = structure_tag_to_rewrap(ops, members, drop, insert_at) {
+        drop.insert(open);
+        drop.insert(close);
+        wrap_with_structure_tag(doc, properties, block_ops, tag, actual_text);
+    }
+}
+
 fn coincident_ops(lines: &[TextLine], targets: &[&TextLine]) -> std::collections::HashSet<usize> {
     let area = |r: [f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).max(0.0);
     let mut drop = std::collections::HashSet::new();
@@ -2240,7 +2523,9 @@ fn rewrite_block_from(
                     || pdfcraft_fonts::source_shaping::required(draft)
                     || !pdfcraft_fonts::embedding::matching_faces(&b.base_font).is_empty()
             }) || registered_face
-                || text.is_some_and(|draft| source_program_completes(doc, &fonts_res, first, draft))
+                || text.is_some_and(|draft| {
+                    source_program_completes(doc, &fonts_res, first, draft) || sibling_face_completes(doc, &fonts_res, first, draft)
+                })
                 || b.rows.iter().any(|row| row.len() > 1)
                 || members.iter().any(|line| line.font != first.font || line.size != first.size || line.color != first.color))
                 && style.family.is_none()
@@ -2563,6 +2848,10 @@ fn rewrite_block_from(
         block_ops.push(Op::new("Tm", emit.tlm.iter().map(|v| n(*v)).collect()));
     }
     let at = if split { start } else { emit.bt_op };
+    // Producers often wrap only the show operator in `/P << /MCID n >> BDC … EMC` inside `BT`.
+    // The rewrite lands at `BT`, so re-wrap or the tag is left empty and the new text untagged.
+    let properties = res.get(b"Properties").and_then(|p| doc.dict(p));
+    preserve_structure_tag(doc, properties.as_ref(), &ops, &members, &mut drop, at, &mut block_ops, Some(&flat));
     let new_data = splice(&pieces, &ops, |i| {
         let insert = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
         (insert, !drop.contains(&i))
