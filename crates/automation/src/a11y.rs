@@ -775,7 +775,7 @@ impl Automation {
     pub(crate) fn pdfx_verify(&self, a: &Args) -> Result<Value> {
         let level = self.pdfx_level(a)?;
         let doc = self.doc(a)?;
-        let issues: Vec<Value> = doc.pdfx_verify(level).iter().map(Self::issue_json).collect();
+        let issues: Vec<Value> = doc.pdfx_verify(level).map_err(failed)?.iter().map(Self::issue_json).collect();
         Ok(json!({
             "level": level.label(),
             "compliant": issues.is_empty(),
@@ -787,7 +787,7 @@ impl Automation {
     pub(crate) fn pdfua_verify(&self, a: &Args) -> Result<Value> {
         let level = self.pdfua_level(a)?;
         let doc = self.doc(a)?;
-        let issues: Vec<Value> = doc.pdfua_verify(level).iter().map(Self::issue_json).collect();
+        let issues: Vec<Value> = doc.pdfua_verify(level).map_err(failed)?.iter().map(Self::issue_json).collect();
         Ok(json!({
             "level": level.label(),
             "compliant": issues.is_empty(),

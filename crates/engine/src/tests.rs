@@ -6140,3 +6140,22 @@ fn undo_never_makes_an_unsaved_document_clean() {
     s.undo(new).unwrap();
     assert!(!s.get(new).unwrap().dirty, "once saved, undo back to the saved state is clean");
 }
+
+/// PDF/X and PDF/UA must error without an object graph — never report compliant via an empty list
+/// the way a missing editor used to look (same contract as [`Document::preflight_run`]).
+#[test]
+fn pdfx_and_pdfua_verify_error_without_object_graph() {
+    let (mut s, id) = session_with(1);
+    {
+        let doc = s.doc_mut(id).unwrap();
+        doc.editor = None;
+        doc.read_only_reason = Some("structure unreadable".into());
+    }
+    let doc = s.get(id).unwrap();
+    let err = doc.pdfx_verify(pdfcraft_preflight::PdfxLevel::X4).expect_err("no graph");
+    assert!(err.contains("object graph"), "{err}");
+    let err = doc.pdfua_verify(pdfcraft_preflight::PdfuaLevel::Ua1).expect_err("no graph");
+    assert!(err.contains("object graph"), "{err}");
+    let err = doc.preflight_run("pdfa-2b").expect_err("no graph");
+    assert!(err.contains("object graph"), "{err}");
+}

@@ -69,11 +69,9 @@ pub fn verify_pdfua(doc: &Document, level: PdfuaLevel) -> Vec<Issue> {
     }
 
     let cat = catalog(doc);
-    let marked = cat
-        .get(b"MarkInfo")
-        .map(|m| doc.resolve(m))
-        .and_then(|m| m.as_dict().cloned())
-        .is_some_and(|m| matches!(m.get(b"Marked"), Some(pdfcraft_cos::Object::Bool(true))));
+    let bool_true =
+        |d: &pdfcraft_cos::Dict, key: &[u8]| d.get(key).map(|v| doc.resolve(v)).is_some_and(|v| matches!(&*v, pdfcraft_cos::Object::Bool(true)));
+    let marked = cat.get(b"MarkInfo").map(|m| doc.resolve(m)).and_then(|m| m.as_dict().cloned()).is_some_and(|m| bool_true(&m, b"Marked"));
     if !marked {
         issue("7.1", "The document is not marked as tagged", None, None, false);
     }
@@ -100,11 +98,8 @@ pub fn verify_pdfua(doc: &Document, level: PdfuaLevel) -> Vec<Issue> {
         issue("7.2", "The document has no language", None, None, false);
     }
 
-    let display_title = cat
-        .get(b"ViewerPreferences")
-        .map(|v| doc.resolve(v))
-        .and_then(|v| v.as_dict().cloned())
-        .is_some_and(|v| matches!(v.get(b"DisplayDocTitle"), Some(pdfcraft_cos::Object::Bool(true))));
+    let display_title =
+        cat.get(b"ViewerPreferences").map(|v| doc.resolve(v)).and_then(|v| v.as_dict().cloned()).is_some_and(|v| bool_true(&v, b"DisplayDocTitle"));
     if !display_title {
         issue("7.1", "The viewer preferences don't display the document title", None, None, false);
     }

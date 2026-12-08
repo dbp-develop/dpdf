@@ -156,6 +156,7 @@ fn pdfx_intent(doc: &Document) -> Option<bool> {
     found
 }
 
+/// PDF/X-4 requires `/Trapped` to be `True` or `False` (ISO 15930-7). `Unknown` does not conform.
 fn trapped(doc: &Document) -> Option<&'static str> {
     let info = doc.resolve(doc.trailer().get(b"Info")?);
     let v = doc.resolve(info.as_dict()?.get(b"Trapped")?);
@@ -163,13 +164,11 @@ fn trapped(doc: &Document) -> Option<&'static str> {
         Object::Name(n) => match n.as_slice() {
             b"True" => Some("True"),
             b"False" => Some("False"),
-            b"Unknown" => Some("Unknown"),
             _ => None,
         },
         Object::String(s) => match s.bytes.as_slice() {
             b"True" => Some("True"),
             b"False" => Some("False"),
-            b"Unknown" => Some("Unknown"),
             _ => None,
         },
         _ => None,

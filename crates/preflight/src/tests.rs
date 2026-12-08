@@ -493,6 +493,26 @@ fn pdfx4_accepts_a_structurally_complete_file() {
 }
 
 #[test]
+fn pdfx4_rejects_trapped_unknown() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/" pdfxid:GTS_PDFXVersion="PDF/X-4"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /OutputIntents [5 0 R] >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Length 4 /N 4 >>\nstream\nicc\nendstream",
+            "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (FOGRA39) /DestOutputProfile 4 0 R >>",
+            meta.as_str(),
+        ],
+        "/Info << /GTS_PDFXVersion (PDF/X-4) /Trapped /Unknown >>",
+    );
+    let issues = verify_pdfx(&doc, PdfxLevel::X4);
+    let msgs = messages(&issues);
+    assert!(msgs.contains(&"The document does not say whether it is trapped"), "{msgs:#?}");
+}
+
+#[test]
 fn pdfua1_reports_missing_tagging_shape() {
     let doc = build(
         &[
@@ -534,6 +554,28 @@ fn pdfua1_accepts_a_structurally_complete_file() {
     );
     assert_eq!(declared(&doc).pdfua, Some(1));
     assert!(verify_pdfua(&doc, PdfuaLevel::Ua1).is_empty(), "{:#?}", verify_pdfua(&doc, PdfuaLevel::Ua1));
+}
+
+#[test]
+fn pdfua1_resolves_indirect_marked_and_display_title() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part="1"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /MarkInfo << /Marked 6 0 R >> /StructTreeRoot 4 0 R /Lang (en-US) /ViewerPreferences << /DisplayDocTitle 7 0 R >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /StructTreeRoot /K << /S /Document /K [] >> >>",
+            meta.as_str(),
+            "true",
+            "true",
+        ],
+        "",
+    );
+    let issues = verify_pdfua(&doc, PdfuaLevel::Ua1);
+    let msgs = messages(&issues);
+    assert!(!msgs.iter().any(|m| m.contains("tagged") || m.contains("document title")), "{msgs:#?}");
+    assert!(issues.is_empty(), "{issues:#?}");
 }
 
 #[test]

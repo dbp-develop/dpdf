@@ -5583,6 +5583,10 @@ fn preflight_and_pdfx_pdfua_through_tools() {
     assert!(a.call("preflight_run", &json!({ "doc": doc, "profile": "nope" })).is_err());
     assert!(a.call("pdfx_verify", &json!({ "doc": doc, "level": "1a" })).is_err());
     assert!(pdfcraft_automation::tools().iter().any(|t| t.name == "preflight_run" && t.read_only && t.command == Some("preflight.run")));
+    // Unknown profile id must not silently pass; pdfx/pdfua share the no-graph error path with preflight_run.
+    let r = ok(&mut a, "preflight_run", json!({ "doc": doc, "profile": "pdfx-4" }));
+    assert_eq!(r["profile"], "pdfx-4");
+    assert_eq!(r["passed"], false);
 }
 
 #[test]

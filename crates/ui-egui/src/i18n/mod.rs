@@ -1568,6 +1568,7 @@ mod tests {
             "Microsoft Word (.docx)",
             "PostScript / EPS",
             "Preflight",
+            "Preflight…",
             "JavaScript",
             "ZIP",
             "{n} {kind}",

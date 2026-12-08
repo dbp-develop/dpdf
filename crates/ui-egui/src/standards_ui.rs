@@ -66,9 +66,25 @@ impl PdfCraftApp {
     }
 
     pub fn preflight_run_selected(&mut self) {
-        let Some((_, id)) = self.active_ids() else { return };
-        let profile = self.preflight.profile_id.clone();
-        self.preflight.report = self.session.get(id).and_then(|d| d.preflight_run(&profile).ok());
+        let Some((_, id)) = self.active_ids() else {
+            self.preflight.report = None;
+            self.notify_tr("Open a document first");
+            return;
+        };
+        // Same id the dialog shows: unknown stored ids fall back to the first built-in.
+        let profile = selected_profile(self);
+        self.preflight.profile_id = profile.id.to_owned();
+        match self.session.get(id).map(|d| d.preflight_run(profile.id)) {
+            Some(Ok(report)) => self.preflight.report = Some(report),
+            Some(Err(err)) => {
+                self.preflight.report = None;
+                self.notify(err);
+            }
+            None => {
+                self.preflight.report = None;
+                self.notify_tr("Open a document first");
+            }
+        }
     }
 }
 
@@ -219,4 +235,52 @@ pub(crate) fn preflight_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Token
         app.preflight_run_selected();
     }
     close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            "<< /Length 20 >>\nstream\nBT /F1 12 Tf (x) Tj ET\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    /// Unknown stored profile ids must resolve like the combo box, and empty docs must toast
+    /// instead of silently clearing the report with `.ok()`.
+    #[test]
+    fn preflight_run_uses_resolved_profile_and_surfaces_missing_doc() {
+        let mut empty = PdfCraftApp::default();
+        empty.preflight.profile_id = "stale".into();
+        empty.preflight_run_selected();
+        assert!(empty.preflight.report.is_none());
+        assert!(empty.toast.as_ref().is_some_and(|(m, _)| m.contains("Open a document")), "{:?}", empty.toast);
+
+        let mut app = PdfCraftApp::default();
+        app.open_bytes("check.pdf", None, fixture()).expect("opens");
+        app.preflight.profile_id = "no-such-profile".into();
+        app.preflight_run_selected();
+        assert_eq!(app.preflight.profile_id, "pdfa-2b", "unknown id falls back to the dialog's profile");
+        let report = app.preflight.report.as_ref().expect("run produces a report");
+        assert_eq!(report.profile.id, "pdfa-2b");
+        assert!(!report.passed, "a plain Helvetica page is not PDF/A-2b");
+    }
 }

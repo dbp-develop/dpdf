@@ -438,6 +438,11 @@
 	Save as PDF/A	Mentés PDF/A-ként
 	Save as PDF/X	Mentés PDF/X-ként
 	Save as PDF/UA	Mentés PDF/UA-ként
+	Verify PDF/X	PDF/X ellenőrzése
+	Verify PDF/UA	PDF/UA ellenőrzése
+	Verify PDF/X…	PDF/X ellenőrzése…
+	Verify PDF/UA…	PDF/UA ellenőrzése…
+	Preflight…	Elővizsgálat…
 	Add search index	Keresőindex hozzáadása
 	Index	Index
 	Manage embedded index	Beágyazott index kezelése
