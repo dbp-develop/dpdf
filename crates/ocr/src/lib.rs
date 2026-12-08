@@ -2,29 +2,101 @@
 //!
 //! Recognition runs the ocrs engine (MIT/Apache-2.0) with its pre-trained models (CC-BY-SA-4.0,
 //! fetched by `cargo xtask models`; see ATTRIBUTION.toml). The caller renders a page to pixels;
-//! [`Ocr::recognize`] finds the words in them, and [`text_layer`] turns words placed in user space
-//! into page content: invisible text (rendering mode 3) over each word, so the page becomes a
-//! searchable image (Acrobat's "Searchable Image (Exact)": the image is left untouched).
+//! [`Ocr::recognize`] / [`Ocr::recognize_in`] finds the words in them, and [`text_layer`] turns
+//! words placed in user space into page content: invisible text (rendering mode 3) over each word,
+//! so the page becomes a searchable image (Acrobat's "Searchable Image (Exact)": the image is left
+//! untouched).
 //!
-//! The models read the Latin alphabet (English and other languages written without accents).
+//! English uses the ocrs recognition model (Latin alphabet without accents). Accented European
+//! languages use the Apache-2.0 PP-OCRv5 Latin recogniser on the same ocrs detector when that
+//! model is installed beside it. The searchable layer is Helvetica in WinAnsiEncoding, so letters
+//! outside WinAnsi still become `?` until a Unicode layer lands.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod ppocr;
+
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rten_imageproc::BoundingRect;
 
 pub use pdfcraft_fonts::helvetica_width;
 
 /// The model files, as named in ATTRIBUTION.toml.
 pub const DETECTION_MODEL: &str = "text-detection.rten";
 pub const RECOGNITION_MODEL: &str = "text-recognition.rten";
+/// PP-OCRv5 Latin recognition model and its one-character-per-line dictionary.
+pub const LATIN_MODEL: &str = "latin-recognition.onnx";
+pub const LATIN_DICTIONARY: &str = "latin-keys.txt";
+/// CTC blank + dictionary lines + appended space for [`LATIN_MODEL`].
+pub const LATIN_CLASSES: usize = 504;
 
 /// The recognition model's alphabet, as it was trained (ocrs-models' `DEFAULT_ALPHABET`): its
 /// output classes follow this order. The ocrs crate's own copy has an `E` where the training had
 /// `€`, which made a scanned "€250" read as "E250".
 pub const ALPHABET: &str = " 0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~€ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// The languages the models read (ISO 639-1); all use the Latin alphabet without accents.
-pub const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
+/// The languages recognition offers (ISO 639-1). English uses ocrs; the rest share the Latin
+/// PP-OCR model when it is installed. Czech and Polish letters outside WinAnsi still become `?`
+/// in the searchable Helvetica layer.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("la", "Latin (accented)"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("es", "Spanish"),
+    ("pt", "Portuguese"),
+    ("it", "Italian"),
+    ("nl", "Dutch"),
+    ("da", "Danish"),
+    ("no", "Norwegian"),
+    ("sv", "Swedish"),
+    ("is", "Icelandic"),
+    ("fi", "Finnish"),
+    ("cs", "Czech"),
+    ("pl", "Polish"),
+];
+
+/// Letters a document language prefers when two readings are close. Empty means no preference.
+pub fn preferred_letters(language: &str) -> &'static str {
+    match language {
+        "fr" => "àâæçéèêëîïôœùûüÿÀÂÆÇÉÈÊËÎÏÔŒÙÛÜŸ",
+        // Capital sharp S (U+1E9E) is outside WinAnsi; keep ß only.
+        "de" => "äöüßÄÖÜ",
+        "es" => "áéíñóúü¿¡ÁÉÍÑÓÚÜ",
+        "pt" => "áàâãçéêíóôõúÁÀÂÃÇÉÊÍÓÔÕÚ",
+        "it" => "àèéìíîòóùÀÈÉÌÍÎÒÓÙ",
+        "nl" => "áéíóúëïöüÁÉÍÓÚËÏÖÜ",
+        "da" | "no" => "åæøÅÆØ",
+        "sv" | "fi" => "åäöÅÄÖ",
+        "is" => "áðéíóúýþæöÁÐÉÍÓÚÝÞÆÖ",
+        "cs" => "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ",
+        "pl" => "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ",
+        _ => "",
+    }
+}
+
+/// Whether `language` is one of [`LANGUAGES`].
+pub fn known_language(language: &str) -> bool {
+    LANGUAGES.iter().any(|(code, _)| *code == language)
+}
+
+/// Whether `language` needs the Latin PP-OCR recogniser (everything except English).
+pub fn uses_latin_recogniser(language: &str) -> bool {
+    known_language(language) && language != "en"
+}
+
+/// Whether the model files needed for `language` are installed.
+pub fn models_installed(language: &str) -> bool {
+    if language == "en" {
+        return Models::find().is_some();
+    }
+    if !uses_latin_recogniser(language) {
+        return false;
+    }
+    Models::find().is_some() && Models::latin_files().is_some()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OcrError {
@@ -38,6 +110,8 @@ pub enum OcrError {
     Recognize(String),
     #[error("the image is empty")]
     EmptyImage,
+    #[error("unsupported OCR language {0:?}")]
+    UnsupportedLanguage(String),
 }
 
 /// Where the two model files are.
@@ -58,6 +132,15 @@ impl Models {
     /// beside the executable ([`Models::dirs_beside_exe`]), then the source tree's `assets/models/`.
     pub fn find() -> Option<Models> {
         Self::search_dirs().iter().find_map(|d| Self::in_dir(d))
+    }
+
+    /// The Latin recognition model and its dictionary, if both sit beside an English pair.
+    pub fn latin_files() -> Option<(PathBuf, PathBuf)> {
+        Self::search_dirs().iter().find_map(|dir| {
+            let model = dir.join(LATIN_MODEL);
+            let dict = dir.join(LATIN_DICTIONARY);
+            (model.is_file() && dict.is_file()).then_some((model, dict))
+        })
     }
 
     /// The directories [`Models::find`] looks in, in order.
@@ -106,6 +189,8 @@ impl Line {
 /// A loaded recogniser. Loading takes a moment; keep one and reuse it.
 pub struct Ocr {
     engine: ocrs::OcrEngine,
+    /// Latin PP-OCR recogniser, loaded on first accented-language request.
+    latin: Mutex<Option<ppocr::PpOcr>>,
 }
 
 impl Ocr {
@@ -118,7 +203,7 @@ impl Ocr {
             ..Default::default()
         };
         let engine = ocrs::OcrEngine::new(params).map_err(|e| OcrError::Load("ocr engine".into(), e.to_string()))?;
-        Ok(Ocr { engine })
+        Ok(Ocr { engine, latin: Mutex::new(None) })
     }
 
     /// Load the models found by [`Models::find`].
@@ -126,13 +211,23 @@ impl Ocr {
         Self::load(&Models::find().ok_or(OcrError::NoModels)?)
     }
 
-    /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels.
+    /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels (English).
     pub fn recognize(&self, pixels: &[u8], width: u32, height: u32) -> Result<Vec<Line>, OcrError> {
+        self.recognize_in(pixels, width, height, "en")
+    }
+
+    /// Recognise with a document language from [`LANGUAGES`]. English uses ocrs recognition;
+    /// the others use the Latin PP-OCR model on the same detector.
+    pub fn recognize_in(&self, pixels: &[u8], width: u32, height: u32, language: &str) -> Result<Vec<Line>, OcrError> {
+        if !known_language(language) {
+            return Err(OcrError::UnsupportedLanguage(language.into()));
+        }
         if width == 0 || height == 0 || pixels.is_empty() {
             return Err(OcrError::EmptyImage);
         }
-        // ocrs wants 1 or 3 channels.
-        let rgb: std::borrow::Cow<[u8]> = if pixels.len() == (width * height * 4) as usize {
+        // Saturating: absurd dimensions from a hostile PDF must not wrap the length check.
+        let rgba_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let rgb: std::borrow::Cow<[u8]> = if pixels.len() == rgba_len && width > 0 && height > 0 {
             pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>().into()
         } else {
             pixels.into()
@@ -142,6 +237,13 @@ impl Ocr {
         let input = self.engine.prepare_input(source).map_err(|e| err(&e))?;
         let found = self.engine.detect_words(&input).map_err(|e| err(&e))?;
         let lines = self.engine.find_text_lines(&input, &found);
+        if uses_latin_recogniser(language) {
+            let boxes: Vec<Vec<[f32; 4]>> = lines
+                .iter()
+                .map(|line| line.iter().map(|r| r.bounding_rect()).map(|r| [r.left(), r.top(), r.right(), r.bottom()]).collect())
+                .collect();
+            return self.recognize_latin(&rgb, width, height, &boxes, preferred_letters(language));
+        }
         let read = self.engine.recognize_text(&input, &lines).map_err(|e| err(&e))?;
         use ocrs::TextItem;
         Ok(read
@@ -160,6 +262,62 @@ impl Ocr {
             .filter(|l| !l.words.is_empty())
             .collect())
     }
+
+    fn latin_reader(&self) -> Result<(), OcrError> {
+        let mut slot = self.latin.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Ok(());
+        }
+        let (model, dict) = Models::latin_files().ok_or(OcrError::NoModels)?;
+        *slot = Some(ppocr::PpOcr::load(&model, &dict, LATIN_CLASSES)?);
+        Ok(())
+    }
+
+    fn recognize_latin(&self, rgb: &[u8], width: u32, height: u32, lines: &[Vec<[f32; 4]>], preferred: &str) -> Result<Vec<Line>, OcrError> {
+        self.latin_reader()?;
+        let slot = self.latin.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = slot.as_ref().ok_or(OcrError::NoModels)?;
+        if lines.len() > 4096 {
+            return Err(OcrError::Recognize("page has more than 4096 text lines".into()));
+        }
+        let mut result = Vec::new();
+        for words in lines {
+            let mut read = Vec::new();
+            for rect in line_pieces(words) {
+                let text = reader.recognize(rgb, width, height, rect, preferred)?;
+                if !text.is_empty() {
+                    read.push(Word { text, rect });
+                }
+            }
+            if !read.is_empty() {
+                result.push(Line { words: read });
+            }
+        }
+        Ok(result)
+    }
+}
+
+const PIECE_ASPECT: f32 = 40.0;
+
+/// Gather word boxes into pieces no wider than [`PIECE_ASPECT`] heights so a long line is read
+/// in parts instead of failing the page.
+fn line_pieces(words: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let union = |a: [f32; 4], b: [f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+    let aspect = |r: [f32; 4]| (r[2] - r[0]) / (r[3] - r[1]).max(1.0);
+    let mut pieces = Vec::new();
+    let mut current: Option<[f32; 4]> = None;
+    for w in words.iter().copied().filter(|w| w.iter().all(|v| v.is_finite())) {
+        current = Some(match current {
+            Some(c) if aspect(union(c, w)) > PIECE_ASPECT => {
+                pieces.push(c);
+                w
+            }
+            Some(c) => union(c, w),
+            None => w,
+        });
+    }
+    pieces.extend(current);
+    pieces
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the
@@ -256,12 +414,25 @@ mod tests {
         assert_eq!(w.up, [0.0, 20.0]);
     }
 
-    /// The text layer is Helvetica in WinAnsiEncoding: every character the model can recognise
-    /// must be one it can hold, or recognised text would be saved as `?`. A model with a wider
-    /// alphabet (Chinese, for example) needs a text layer in another font first.
+    /// The text layer is Helvetica in WinAnsiEncoding: every character the English model can
+    /// recognise must be one it can hold, or recognised text would be saved as `?`. A model with
+    /// a wider alphabet (Chinese, for example) needs a text layer in another font first.
     #[test]
     fn the_model_alphabet_fits_the_text_layer_font() {
         assert_eq!(pdfcraft_fonts::first_undrawable(ALPHABET), None);
+    }
+
+    /// Western European preferences fit WinAnsi; Czech/Polish name letters that do not, so the
+    /// searchable layer still replaces those until a Unicode layer lands.
+    #[test]
+    fn western_european_preferences_fit_win_ansi() {
+        for code in ["fr", "de", "es", "pt", "it", "nl", "da", "no", "sv", "fi", "is"] {
+            assert_eq!(pdfcraft_fonts::first_undrawable(preferred_letters(code)), None, "{code}");
+        }
+        assert!(pdfcraft_fonts::first_undrawable(preferred_letters("pl")).is_some());
+        assert!(pdfcraft_fonts::first_undrawable(preferred_letters("cs")).is_some());
+        assert!(known_language("de") && uses_latin_recogniser("de") && !uses_latin_recogniser("en"));
+        assert!(!known_language("zh"));
     }
 
     #[test]

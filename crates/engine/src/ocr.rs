@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
-pub use pdfcraft_ocr::{LANGUAGES, Models, Ocr, OcrError, PlacedWord};
+pub use pdfcraft_ocr::{LANGUAGES, Models, Ocr, OcrError, PlacedWord, known_language, models_installed};
 
 use crate::{DocId, Edit, EditError, Session};
 
@@ -18,7 +18,8 @@ use crate::{DocId, Edit, EditError, Session};
 pub struct OcrSettings {
     /// Resolution pages are rendered at for recognition (Acrobat's "Downsample to" choices).
     pub dpi: f32,
-    /// Language code from [`LANGUAGES`] (the models read the Latin alphabet, whatever this says).
+    /// Language code from [`LANGUAGES`]. English uses the ocrs recogniser; the others use the
+    /// Latin PP-OCR model when it is installed.
     pub language: String,
     /// Leave pages that already have text alone (Acrobat reports "page contains renderable
     /// text" and skips them). When `false`, such pages are read too (a picture on a page that
@@ -84,9 +85,14 @@ pub fn engine() -> Result<Arc<Ocr>, String> {
     Ok(o)
 }
 
-/// Whether the recognition models are installed.
+/// Whether the English recognition models are installed (detection + ocrs recognition).
 pub fn available() -> bool {
     Models::find().is_some()
+}
+
+/// Whether the models needed for `language` are installed.
+pub fn language_available(language: &str) -> bool {
+    models_installed(language)
 }
 
 /// Everything recognition needs from a document, detached from the session.
@@ -130,7 +136,7 @@ impl OcrJob {
                 out.push(skip(&e));
                 continue;
             }
-            let lines = match ocr.recognize(&shot.rgba, shot.width, shot.height) {
+            let lines = match ocr.recognize_in(&shot.rgba, shot.width, shot.height, &self.settings.language) {
                 Ok(l) => l,
                 Err(e) => {
                     out.push(skip(&e.to_string()));
@@ -203,6 +209,12 @@ impl Session {
 
     /// Recognise text on `pages` and add it, in one call (the CLI and agents use this).
     pub fn recognize_text(&mut self, id: DocId, pages: &[usize], settings: OcrSettings) -> Result<Vec<OcrPage>, String> {
+        if !known_language(&settings.language) {
+            return Err(format!("unsupported OCR language {:?}", settings.language));
+        }
+        if !models_installed(&settings.language) {
+            return Err(OcrError::NoModels.to_string());
+        }
         let job = self.ocr_job(id, pages, settings).ok_or("no such document")?;
         if let Some(why) = self.get(id).and_then(|d| d.read_only_reason.clone()) {
             return Err(why);
@@ -238,6 +250,12 @@ pub fn recognize_file(
     ocr: &Ocr,
     progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<FileResult, String> {
+    if !known_language(&settings.language) {
+        return Err(format!("unsupported OCR language {:?}", settings.language));
+    }
+    if !models_installed(&settings.language) {
+        return Err(OcrError::NoModels.to_string());
+    }
     let mut s = Session::new();
     let id = s.open(name, None, bytes.clone(), password).map_err(|e| e.to_string())?;
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {

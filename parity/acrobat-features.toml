@@ -6503,9 +6503,9 @@ tier = "P0"
 milestone = "M10"
 status = "partial"
 commands = ["ocr.recognize"]
-tools = ["ocr_recognize"]
-evidence = ["crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text"]
-notes = "Language choice exists, but the models read only the Latin alphabet without accents (English)."
+tools = ["ocr_recognize", "ocr_status"]
+evidence = ["crates/ocr/src/lib.rs::western_european_preferences_fit_win_ansi", "crates/ocr/src/ppocr.rs::a_close_preferred_letter_wins_and_a_clear_other_letter_stays", "crates/engine/src/tests.rs::recognize_text_keeps_german_umlauts_when_latin_model_installed", "crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text"]
+notes = "English (ocrs) plus Latin (accented) and named European languages (fr, de, es, pt, it, nl, da, no, sv, is, fi, cs, pl) via PP-OCRv5 Latin on the ocrs detector when latin-recognition.onnx is installed (`cargo xtask models`; ocr_status reports per-language available). Named languages prefer their own letters on close CTC scores. Still missing: CJK/Cyrillic/Arabic/Hebrew/Indic; a Unicode text layer so Czech/Polish letters outside WinAnsi are not saved as ?; deskew/rotation; OCR in the browser."
 
 [[feature]]
 id = "ocr.searchable-image"

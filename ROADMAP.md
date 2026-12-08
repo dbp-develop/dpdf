@@ -172,6 +172,7 @@ Ranked; detail and the full milestone table in [docs/roadmap.md](docs/roadmap.md
 
 ## Progress log
 
+- **2026-12-09 (M10, OCR languages):** Recognize Text offers accented Latin languages (la, fr, de, es, pt, it, nl, da, no, sv, is, fi, cs, pl) via PP-OCRv5 Latin on the ocrs detector when `latin-recognition.onnx` is installed. English stays on ocrs. `ocr_status` reports per-language availability. Still missing: CJK/Cyrillic/Arabic, Unicode searchable layer (Czech/Polish letters outside WinAnsi), deskew/rotation, OCR in the browser. Gap 7 hours 40–75 → 25–50.
 - **2026-12-09 (M10, create.from-office):** Create PDF from Office is partial: LibreOffice/`soffice` sidecar when on PATH for layout-preserving Word/Excel/PowerPoint/OpenDocument conversion; built-in `.docx` fallback keeps paragraphs, Heading 1/2, basic tables and PNG/JPEG images. Wired through `convert_to_pdf`, Create ▸ Single/Multiple files, and `doc_create`/`doc_create_multiple`. Word export keeps `/BaseFont` family hints and positions tall multi-column pages. Gap 8 estimate 35–70 h remaining.
 - **2026-10-19 (M14, #3373):** The main menu and its long submenus scroll in short windows, keeping their commands reachable. Estimates unchanged.
 
