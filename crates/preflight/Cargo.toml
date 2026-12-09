@@ -1,6 +1,6 @@
 [package]
 name = "pdfcraft-preflight"
-description = "Standards: verify PDF/A (ISO 19005) conformance and convert documents to PDF/A-2b or 3b"
+description = "Standards: Preflight profiles, PDF/A-2b/3b, PDF/X-4 and PDF/UA-1 structural verify, PDF/A convert"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

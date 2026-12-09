@@ -467,6 +467,11 @@
 	Save as PDF/A	PDF/A として保存
 	Save as PDF/X	PDF/X として保存
 	Save as PDF/UA	PDF/UA として保存
+	Verify PDF/X	PDF/X を検証
+	Verify PDF/UA	PDF/UA を検証
+	Verify PDF/X…	PDF/X を検証…
+	Verify PDF/UA…	PDF/UA を検証…
+	Preflight…	プリフライト…
 	Add search index	検索インデックスを追加
 	Index	インデックス
 	Manage embedded index	埋め込みインデックスを管理

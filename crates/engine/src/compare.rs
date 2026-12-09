@@ -25,6 +25,36 @@ impl crate::Document {
         self.editor.as_ref().map(|e| pdfcraft_preflight::verify(&e.cos, level)).unwrap_or_default()
     }
 
+    /// Standards ▸ Verify PDF/X: structural rules for `level` (currently PDF/X-4).
+    ///
+    /// Errors when the document has no object graph, as [`Self::preflight_run`] does — never
+    /// reports compliant by defaulting to an empty issue list.
+    pub fn pdfx_verify(&self, level: pdfcraft_preflight::PdfxLevel) -> Result<Vec<pdfcraft_preflight::Issue>, String> {
+        match &self.editor {
+            Some(e) => Ok(pdfcraft_preflight::verify_pdfx(&e.cos, level)),
+            None => Err("the document has no object graph to check".into()),
+        }
+    }
+
+    /// Standards ▸ Verify PDF/UA: structural tagging rules for `level` (currently PDF/UA-1).
+    ///
+    /// Errors when the document has no object graph, as [`Self::preflight_run`] does — never
+    /// reports compliant by defaulting to an empty issue list.
+    pub fn pdfua_verify(&self, level: pdfcraft_preflight::PdfuaLevel) -> Result<Vec<pdfcraft_preflight::Issue>, String> {
+        match &self.editor {
+            Some(e) => Ok(pdfcraft_preflight::verify_pdfua(&e.cos, level)),
+            None => Err("the document has no object graph to check".into()),
+        }
+    }
+
+    /// Print production ▸ Preflight: run a built-in profile by id.
+    pub fn preflight_run(&self, profile: &str) -> Result<pdfcraft_preflight::ProfileReport, String> {
+        match &self.editor {
+            Some(e) => pdfcraft_preflight::run(&e.cos, profile),
+            None => Err("the document has no object graph to check".into()),
+        }
+    }
+
     /// The standards the document declares (Standards panel).
     pub fn standards(&self) -> pdfcraft_preflight::Declared {
         self.editor.as_ref().map(|e| pdfcraft_preflight::declared(&e.cos)).unwrap_or_default()

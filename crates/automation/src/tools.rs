@@ -1109,10 +1109,25 @@ pub fn tools() -> Vec<ToolDef> {
         t("doc_export_office", "Export to Word, PowerPoint, HTML or RTF", "Export a PDF ▸ Word (.docx), PowerPoint (.pptx, one slide per page), HTML (.html, one file with images inline) or RTF (.rtf), chosen by path's extension: text, headings, bold and italic. Word uses borderless inferred tables and positioned editable shapes on pages with artwork, rotated or large text; each source page retains its size. Font matching and vector graphics remain limited. Export reads forms 50 deep and up to 50 000 a page, counting forms the page draws itself. Pages that go past either limit are listed in truncated_pages, with a warning; the text and images of the forms left out are missing.")
             .cmd("export.docx")
             .with(schema(json!({ "doc": doc(), "path": { "type": "string" } }), &["doc", "path"])),
-        t("pdfa_verify", "Verify PDF/A", "Standards ▸ Verify PDF/A compliance: the PDF/A-2b or 3b rules the document breaks (ISO 19005 clause, message, page, whether Save as PDF/A can fix it), plus what it declares.")
+        t("pdfa_verify", "Verify PDF/A", "Standards ▸ Verify PDF/A compliance: the PDF/A-2b or 3b rules the document breaks (ISO 19005 clause, message, page, whether Save as PDF/A can fix it), plus what it declares (PDF/A, PDF/X, PDF/UA, output intents).")
             .ro()
             .cmd("standards.pdfa")
             .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["2b", "3b"], "description": "Default 2b." } }), &["doc"])),
+        t("pdfx_verify", "Verify PDF/X", "Standards ▸ Verify PDF/X: structural PDF/X-4 rules (identification, GTS_PDFX output intent with profile, Trapped, encryption, fonts, LZW, external streams, forbidden actions/annotations). Not a full press check.")
+            .ro()
+            .cmd("standards.pdfx")
+            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["4"], "description": "Default 4 (PDF/X-4)." } }), &["doc"])),
+        t("pdfua_verify", "Verify PDF/UA", "Standards ▸ Verify PDF/UA: structural PDF/UA-1 rules (pdfuaid identification, MarkInfo, structure tree, Lang, DisplayDocTitle, encryption). Deeper accessibility rules stay on accessibility_check.")
+            .ro()
+            .cmd("standards.pdfua")
+            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["1"], "description": "Default 1 (PDF/UA-1)." } }), &["doc"])),
+        t("preflight_profiles", "List Preflight profiles", "Print production ▸ Preflight: the built-in profiles (id, title, summary). Verification only; fixups for PDF/A remain on pdfa_convert.")
+            .ro()
+            .with(schema(json!({}), &[])),
+        t("preflight_run", "Run Preflight", "Print production ▸ Preflight: run a built-in profile (pdfa-2b, pdfa-3b, pdfx-4, pdfua-1, online-publishing). Returns passed and the issues. Does not modify the document.")
+            .ro()
+            .cmd("preflight.run")
+            .with(schema(json!({ "doc": doc(), "profile": { "type": "string", "description": "Built-in profile id from preflight_profiles." } }), &["doc", "profile"])),
         t("print_readiness", "Print readiness", "Verification only. Reports effective image resolution where each image is drawn (not against the page size), page boxes and bleed past the trim, output intents, fonts that are not embedded, and the PDF/A-2b structural result. Does not modify the document, embed fonts, invent a press profile, or check PDF/X.")
             .ro()
             .with(schema(json!({ "doc": doc() }), &["doc"])),

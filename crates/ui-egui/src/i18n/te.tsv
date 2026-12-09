@@ -444,6 +444,11 @@ comment menu	Edit	సవరించు
 	Save as PDF/A	PDF/Aగా సేవ్ చేయి
 	Save as PDF/X	PDF/Xగా సేవ్ చేయి
 	Save as PDF/UA	PDF/UAగా సేవ్ చేయి
+	Verify PDF/X	PDF/Xని ధృవీకరించు
+	Verify PDF/UA	PDF/UAని ధృవీకరించు
+	Verify PDF/X…	PDF/Xని ధృవీకరించు…
+	Verify PDF/UA…	PDF/UAని ధృవీకరించు…
+	Preflight…	ప్రీఫ్లైట్…
 	Add search index	శోధన ఇండెక్స్‌ను జోడించు
 	Index	ఇండెక్స్
 	Manage embedded index	పొందుపరిచిన ఇండెక్స్‌ను నిర్వహించు

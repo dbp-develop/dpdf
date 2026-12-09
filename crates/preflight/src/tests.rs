@@ -70,29 +70,57 @@ fn verify_reports_what_breaks_pdfa() {
     assert_eq!(font.said(&|w: &str| format!("«{w}»")), "«The font {} isn't embedded»".replace("{}", "Helvetica"));
 }
 
-/// Every problem the rules can report is listed in `WORDINGS`, so an interface showing them in
-/// another language has something to translate. The wording is `verify`'s second argument, which is
-/// what this reads off the file; the sentences `convert` reports as fixed are not wordings.
+/// Every problem the rules can report is listed in the matching WORDINGS list, so an interface
+/// showing them in another language has something to translate. The wording is `issue`'s second
+/// argument; the sentences `convert` reports as fixed are not wordings.
 #[test]
 fn wordings_are_complete() {
-    let source = include_str!("lib.rs");
-    let mut said = Vec::new();
-    let mut rest = source;
-    while let Some(at) = rest.find("issue(\"") {
-        rest = &rest[at + 7..];
-        // Step over the clause, then take the wording that follows it.
-        let Some(end) = rest.find('"') else { break };
-        rest = &rest[end + 1..];
-        let Some(text) = rest.strip_prefix(", \"") else { continue };
-        let Some(end) = text.find('"') else { break };
-        said.push(&text[..end]);
-        rest = text;
+    fn collect(source: &str) -> Vec<&str> {
+        let mut said = Vec::new();
+        let mut rest = source;
+        while let Some(at) = rest.find("issue(\"") {
+            rest = &rest[at + 7..];
+            let Some(end) = rest.find('"') else { break };
+            rest = &rest[end + 1..];
+            let Some(text) = rest.strip_prefix(", \"") else { continue };
+            let Some(end) = text.find('"') else { break };
+            said.push(&text[..end]);
+            rest = text;
+        }
+        said
     }
-    assert!(said.len() >= 24, "the wordings are not being read off the file: {said:#?}");
-    let missing: Vec<&&str> = said.iter().filter(|word| !WORDINGS.contains(word)).collect();
+    let mut pdfa = collect(include_str!("lib.rs"));
+    // Font problems go through `check_font(clause, pattern, …)`, so their patterns aren't
+    // written as `issue("clause", "…")` and the scanner above misses them.
+    for font in ["The font {} isn't embedded", "A font isn't embedded"] {
+        if !pdfa.contains(&font) {
+            pdfa.push(font);
+        }
+    }
+    assert!(pdfa.len() >= 24, "the wordings are not being read off the file: {pdfa:#?}");
+    let missing: Vec<&&str> = pdfa.iter().filter(|word| !WORDINGS.contains(word)).collect();
     assert!(missing.is_empty(), "add these to WORDINGS, and a translation of each to every interface: {missing:#?}");
-    let unsaid: Vec<&&str> = WORDINGS.iter().filter(|word| !said.contains(word)).collect();
+    let unsaid: Vec<&&str> = WORDINGS.iter().filter(|word| !pdfa.contains(word)).collect();
     assert!(unsaid.is_empty(), "WORDINGS lists problems the rules no longer report: {unsaid:#?}");
+
+    let mut pdfx = collect(include_str!("pdfx.rs"));
+    for font in ["The font {} isn't embedded", "A font isn't embedded"] {
+        if !pdfx.contains(&font) {
+            pdfx.push(font);
+        }
+    }
+    assert!(!pdfx.is_empty(), "{pdfx:#?}");
+    let missing: Vec<&&str> = pdfx.iter().filter(|word| !PDFX_WORDINGS.contains(word)).collect();
+    assert!(missing.is_empty(), "add these to PDFX_WORDINGS: {missing:#?}");
+    let unsaid: Vec<&&str> = PDFX_WORDINGS.iter().filter(|word| !pdfx.contains(word)).collect();
+    assert!(unsaid.is_empty(), "PDFX_WORDINGS lists problems the rules no longer report: {unsaid:#?}");
+
+    let pdfua = collect(include_str!("pdfua.rs"));
+    assert!(!pdfua.is_empty(), "{pdfua:#?}");
+    let missing: Vec<&&str> = pdfua.iter().filter(|word| !PDFUA_WORDINGS.contains(word)).collect();
+    assert!(missing.is_empty(), "add these to PDFUA_WORDINGS: {missing:#?}");
+    let unsaid: Vec<&&str> = PDFUA_WORDINGS.iter().filter(|word| !pdfua.contains(word)).collect();
+    assert!(unsaid.is_empty(), "PDFUA_WORDINGS lists problems the rules no longer report: {unsaid:#?}");
 }
 
 #[test]
@@ -416,4 +444,251 @@ fn oversized_xmp_is_refused_while_decoding() {
     let Object::Stream(stream) = &*raw else { panic!("fixture has no metadata stream") };
     assert_eq!(stream.decoded().unwrap().len(), xmp::MAX_XMP_BYTES + 1, "fixture must actually decompress");
     assert!(metadata(&doc).is_none(), "compressed metadata must be limited during decoding");
+}
+
+#[test]
+fn pdfx4_reports_missing_identification_and_intent() {
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length 20 >>\nstream\nBT /F1 12 Tf (x) Tj ET\nendstream",
+        ],
+        "",
+    );
+    let issues = verify_pdfx(&doc, PdfxLevel::X4);
+    let msgs = messages(&issues);
+    for want in [
+        "The document does not identify itself as PDF/X-4",
+        "The document has no PDF/X output intent",
+        "The document does not say whether it is trapped",
+        "The font Helvetica isn't embedded",
+    ] {
+        assert!(msgs.contains(&want), "missing {want:?} in {msgs:#?}");
+    }
+    for i in &issues {
+        assert!(PDFX_WORDINGS.contains(&i.pattern), "{:?} not in PDFX_WORDINGS", i.pattern);
+    }
+}
+
+#[test]
+fn pdfx4_accepts_a_structurally_complete_file() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/" pdfxid:GTS_PDFXVersion="PDF/X-4"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /OutputIntents [5 0 R] >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Length 4 /N 4 >>\nstream\nicc\nendstream",
+            "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (FOGRA39) /DestOutputProfile 4 0 R >>",
+            meta.as_str(),
+        ],
+        "/Info << /GTS_PDFXVersion (PDF/X-4) /Trapped /False >>",
+    );
+    assert_eq!(declared(&doc).pdfx.as_deref(), Some("PDF/X-4"));
+    assert!(verify_pdfx(&doc, PdfxLevel::X4).is_empty(), "{:#?}", verify_pdfx(&doc, PdfxLevel::X4));
+}
+
+#[test]
+fn pdfx4_rejects_trapped_unknown() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/" pdfxid:GTS_PDFXVersion="PDF/X-4"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /OutputIntents [5 0 R] >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Length 4 /N 4 >>\nstream\nicc\nendstream",
+            "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (FOGRA39) /DestOutputProfile 4 0 R >>",
+            meta.as_str(),
+        ],
+        "/Info << /GTS_PDFXVersion (PDF/X-4) /Trapped /Unknown >>",
+    );
+    let issues = verify_pdfx(&doc, PdfxLevel::X4);
+    let msgs = messages(&issues);
+    assert!(msgs.contains(&"The document does not say whether it is trapped"), "{msgs:#?}");
+}
+
+#[test]
+fn pdfua1_reports_missing_tagging_shape() {
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+        ],
+        "",
+    );
+    let issues = verify_pdfua(&doc, PdfuaLevel::Ua1);
+    let msgs = messages(&issues);
+    for want in [
+        "The metadata doesn't identify the file as PDF/UA-1",
+        "The document is not marked as tagged",
+        "The document has no structure tree",
+        "The document has no language",
+        "The viewer preferences don't display the document title",
+    ] {
+        assert!(msgs.contains(&want), "missing {want:?} in {msgs:#?}");
+    }
+    for i in &issues {
+        assert!(PDFUA_WORDINGS.contains(&i.pattern), "{:?} not in PDFUA_WORDINGS", i.pattern);
+    }
+}
+
+#[test]
+fn pdfua1_accepts_a_structurally_complete_file() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part="1"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /MarkInfo << /Marked true >> /StructTreeRoot 4 0 R /Lang (en-US) /ViewerPreferences << /DisplayDocTitle true >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /StructTreeRoot /K << /S /Document /K [] >> >>",
+            meta.as_str(),
+        ],
+        "",
+    );
+    assert_eq!(declared(&doc).pdfua, Some(1));
+    assert!(verify_pdfua(&doc, PdfuaLevel::Ua1).is_empty(), "{:#?}", verify_pdfua(&doc, PdfuaLevel::Ua1));
+}
+
+#[test]
+fn pdfua1_resolves_indirect_marked_and_display_title() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part="1"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /MarkInfo << /Marked 6 0 R >> /StructTreeRoot 4 0 R /Lang (en-US) /ViewerPreferences << /DisplayDocTitle 7 0 R >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /StructTreeRoot /K << /S /Document /K [] >> >>",
+            meta.as_str(),
+            "true",
+            "true",
+        ],
+        "",
+    );
+    let issues = verify_pdfua(&doc, PdfuaLevel::Ua1);
+    let msgs = messages(&issues);
+    assert!(!msgs.iter().any(|m| m.contains("tagged") || m.contains("document title")), "{msgs:#?}");
+    assert!(issues.is_empty(), "{issues:#?}");
+}
+
+#[test]
+fn preflight_profiles_run_and_list() {
+    assert_eq!(profiles().len(), 5);
+    assert!(profile("pdfa-2b").is_some());
+    assert!(profile("nope").is_none());
+    let doc = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length 20 >>\nstream\nBT /F1 12 Tf (x) Tj ET\nendstream",
+        ],
+        "",
+    );
+    let r = run(&doc, "pdfa-2b").unwrap();
+    assert!(!r.passed);
+    assert!(r.issues.iter().any(|i| i.pattern.contains("XMP") || i.message.contains("XMP")));
+    let r = run(&doc, "online-publishing").unwrap();
+    assert!(r.issues.iter().any(|i| i.message.contains("Helvetica")));
+    assert!(
+        r.issues.iter().all(|i| {
+            matches!(
+                i.pattern,
+                "The document is encrypted"
+                    | "The font {} isn't embedded"
+                    | "A font isn't embedded"
+                    | "A stream uses LZW compression"
+                    | "A stream refers to an external file"
+            ) && !i.fixable
+        }),
+        "{:#?}",
+        r.issues
+    );
+    let r = run(&doc, "pdfx-4").unwrap();
+    assert!(!r.passed);
+    let r = run(&doc, "pdfua-1").unwrap();
+    assert!(!r.passed);
+    assert!(run(&doc, "no-such").is_err());
+}
+
+fn ua1_complete() -> Document {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part="1"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /MarkInfo << /Marked true >> /StructTreeRoot 4 0 R /Lang (en-US) /ViewerPreferences << /DisplayDocTitle true >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /StructTreeRoot /K << /S /Document /K [] >> >>",
+            meta.as_str(),
+        ],
+        "",
+    )
+}
+
+fn with_encrypt_p(mut doc: Document, p: Option<i64>) -> Document {
+    // Opened unencrypted, then attach a synthetic `/Encrypt` for the structural check only.
+    let mut enc = pdfcraft_cos::Dict::new();
+    enc.set(b"Filter".to_vec(), pdfcraft_cos::Object::name("Standard"));
+    if let Some(bits) = p {
+        enc.set(b"P".to_vec(), pdfcraft_cos::Object::Int(bits));
+    }
+    doc.trailer_mut().set(b"Encrypt".to_vec(), pdfcraft_cos::Object::Dict(enc));
+    doc
+}
+
+/// ISO 14289-1 §7.16: encryption is allowed when `/P` bit 10 permits accessibility extraction.
+#[test]
+fn pdfua1_allows_encryption_with_accessibility_bit() {
+    let doc = with_encrypt_p(ua1_complete(), Some(512)); // bit 10
+    assert!(verify_pdfua(&doc, PdfuaLevel::Ua1).is_empty(), "{:#?}", verify_pdfua(&doc, PdfuaLevel::Ua1));
+}
+
+#[test]
+fn pdfua1_rejects_encryption_without_accessibility_bit() {
+    let doc = with_encrypt_p(ua1_complete(), Some(4));
+    let issues = verify_pdfua(&doc, PdfuaLevel::Ua1);
+    assert!(
+        issues.iter().any(|i| i.clause == "7.16" && i.pattern == "Encryption doesn't allow accessibility extraction" && !i.fixable),
+        "{issues:#?}"
+    );
+}
+
+#[test]
+fn pdfua1_rejects_encryption_when_p_unreadable() {
+    let doc = with_encrypt_p(ua1_complete(), None);
+    let issues = verify_pdfua(&doc, PdfuaLevel::Ua1);
+    assert!(
+        issues.iter().any(|i| i.clause == "7.16" && i.pattern == "Encryption permissions for accessibility extraction can't be read" && !i.fixable),
+        "{issues:#?}"
+    );
+}
+
+#[test]
+fn pdfx_and_pdfua_issues_are_not_marked_fixable() {
+    let issues = verify_pdfx(&messy(), PdfxLevel::X4);
+    assert!(!issues.is_empty());
+    assert!(issues.iter().all(|i| !i.fixable), "{issues:#?}");
+    let issues = verify_pdfua(&messy(), PdfuaLevel::Ua1);
+    assert!(!issues.is_empty());
+    assert!(issues.iter().all(|i| !i.fixable), "{issues:#?}");
+    let online = run(&messy(), "online-publishing").unwrap();
+    assert!(!online.issues.is_empty());
+    assert!(online.issues.iter().all(|i| !i.fixable), "{:#?}", online.issues);
+}
+
+#[test]
+fn empty_xmp_pdfx_version_is_none() {
+    let xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/" pdfxid:GTS_PDFXVersion="   "/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let doc = build(&["<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", meta.as_str()], "");
+    assert_eq!(declared(&doc).pdfx, None);
 }

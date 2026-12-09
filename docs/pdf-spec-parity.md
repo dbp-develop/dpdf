@@ -1,6 +1,6 @@
 # PDF specification and standards parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-14 · **Change:** minor (§12.4.4: page transitions and display times read) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
+> **Last reviewed:** 2026-12-09 · **Last updated:** 2026-12-09 · **Change:** minor (Preflight profiles; PDF/X-4 and PDF/UA-1 structural verify) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
 How much of ISO 32000-2 (PDF 2.0) and the PDF subset standards PdfCraft implements, set against
 what Acrobat Pro implements. This is PdfCraft's equivalent of a "geometry" or "codec" checklist:
@@ -119,17 +119,18 @@ are borrowed; PDF 2.0 additions and most subset standards are missing. **150–2
 | PDF/A-1a/b (ISO 19005-1) | verify, convert | none | |
 | PDF/A-2a/b/u, PDF/A-3a/b/u | verify, convert | **partial**: 2b and 3b structural rules and conversion (sRGB intent; not CMYK) | |
 | PDF/A-4, 4e, 4f | verify, convert | none | |
-| PDF/X-1a, X-3, X-4 (ISO 15930) | verify, convert | none | |
-| PDF/UA-1, PDF/UA-2 (ISO 14289) | verify (Preflight), checker | Accessibility Checker (32 rules, Acrobat's own), no PDF/UA verification | |
+| PDF/X-1a, X-3, X-4 (ISO 15930) | verify, convert | **partial**: X-4 structural verify only (no convert; no X-1a/3) | |
+| PDF/UA-1, PDF/UA-2 (ISO 14289) | verify (Preflight), checker | **partial**: UA-1 structural verify + Accessibility Checker (32 rules); no UA-2 | |
 | PDF/E, PDF/VT | verify, convert | none | |
-| Preflight (profiles, fixups, reports) | hundreds of profiles | none | |
+| Preflight (profiles, fixups, reports) | hundreds of profiles | **partial**: five built-in verify profiles; no fixups/reports/droplets | |
 | Factur-X / ZUGFeRD (e-invoice in PDF/A-3) | Preflight checks | none | |
-| **All subset standards** | | | **65–115** (gap 9) |
+| **All subset standards** | | | **55–100** remaining (gap 9) |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | Preflight profiles (`pdfa-2b`/`3b`, `pdfx-4`, `pdfua-1`, `online-publishing`); PDF/X-4 and PDF/UA-1 structural verify |
 | 2026-12-09 | minor | §12.8: PKCS #11 module path, timestamp-server preferences, opt-in online OCSP/CRL + automation tools |
 | 2026-10-14 | minor | §12.4.4: `/Trans` and `/Dur` read into `DocInfo::transitions` and reported by `doc_info` |
 | 2026-10-11 | minor | §7.6.4: encrypted files we write open in Acrobat (#774, fixed by #836) |
