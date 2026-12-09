@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.2] - 2026-12-09 — Left tools pane and bookmarks open behaviour
+
+### Fixed
+- **Collapsible, resizable left tools pane**: the mode bar gains a Show/Hide tools control; Close still collapses the pane; drag-resize width is kept in the existing docking settings (also via `tools-width`).
+- **Unwanted Bookmarks pane**: opening a PDF that only has an outline no longer opens Bookmarks by itself. The rail, View ▸ Side panels, bookmark commands, and `/PageMode /UseOutlines` still open it on purpose.
+
+---
+
 ## [2.0.1] - 2026-11-09 — Complete UI/UX Redesign & Modern Design System
 
 ### Added
