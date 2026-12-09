@@ -102,6 +102,34 @@ impl Workspace {
         Ok(())
     }
 
+    /// Width of the Tools split in points, when Tools sits in a horizontal split whose fixed
+    /// side is the Tools pane (the usual left-tools / right-tools layout).
+    pub fn tools_width(&self) -> Option<f32> {
+        tools_split_size(&self.layout.root)
+    }
+
+    /// Drag-resize the Tools pane; clamped to the same limits the dock surface uses.
+    /// Mutates only on success: a failed resize never leaves a previously closed Tools pane open.
+    pub fn set_tools_width(&mut self, width: f32) -> Result<(), String> {
+        if !width.is_finite() {
+            return Err("tools width must be finite".into());
+        }
+        let width = width.clamp(TOOLS_MIN_WIDTH, TOOLS_MAX_WIDTH);
+        let was_open = self.layout.contains(&Panel::Tools);
+        let mut next = self.clone();
+        if !was_open {
+            next.set_visible(Panel::Tools, true)?;
+        }
+        let (path, tools_in_first) = tools_split_target(&next.layout.root).ok_or("The tools panel is not in a resizable split")?;
+        let size = if tools_in_first { SplitSize::FixedFirst(width) } else { SplitSize::FixedSecond(width) };
+        next.apply(Action::ResizeSplit { path, size })?;
+        if !was_open {
+            next.set_visible(Panel::Tools, false)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.layout.validate().map_err(|error| error.to_string())?;
         if !self.layout.contains(&Panel::Canvas) || self.hidden.len() > Panel::ALL.len() {
@@ -441,13 +469,88 @@ pub fn show(app: &mut crate::PdfCraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Narrowest Tools pane the dock will accept (icon-labelled rows still fit).
+const TOOLS_MIN_WIDTH: f32 = 180.0;
+const TOOLS_MAX_WIDTH: f32 = 520.0;
+
 fn panel_limits(panel: &Panel) -> PanelLimits {
     let (min, max_width) = match panel {
         Panel::Canvas => (egui::vec2(160.0, 160.0), 1_000_000.0),
-        Panel::Tools => (egui::vec2(240.0, 120.0), 520.0),
+        Panel::Tools => (egui::vec2(TOOLS_MIN_WIDTH, 120.0), TOOLS_MAX_WIDTH),
         Panel::Inspector => (egui::vec2(260.0, 120.0), 520.0),
     };
     PanelLimits { min, max: egui::vec2(max_width, 1_000_000.0) }
+}
+
+/// Innermost horizontal split that puts Tools on exactly one side, plus whether Tools is the first child.
+fn tools_split_target(root: &Option<Node<Panel>>) -> Option<(Vec<bool>, bool)> {
+    fn find(node: &Node<Panel>, path: &mut Vec<bool>) -> Option<(Vec<bool>, bool)> {
+        match node {
+            Node::Split { axis: SplitAxis::Horizontal, first, second, .. } => {
+                let in_first = node_contains(first, Panel::Tools);
+                let in_second = node_contains(second, Panel::Tools);
+                if in_first != in_second {
+                    let into_first = in_first;
+                    path.push(!into_first);
+                    if let Some(deeper) = find(if into_first { first } else { second }, path) {
+                        return Some(deeper);
+                    }
+                    path.pop();
+                    return Some((path.clone(), into_first));
+                }
+                path.push(false);
+                if let Some(found) = find(first, path) {
+                    return Some(found);
+                }
+                path.pop();
+                path.push(true);
+                if let Some(found) = find(second, path) {
+                    return Some(found);
+                }
+                path.pop();
+                None
+            }
+            Node::Split { first, second, .. } => {
+                path.push(false);
+                if let Some(found) = find(first, path) {
+                    return Some(found);
+                }
+                path.pop();
+                path.push(true);
+                if let Some(found) = find(second, path) {
+                    return Some(found);
+                }
+                path.pop();
+                None
+            }
+            _ => None,
+        }
+    }
+    let mut path = Vec::new();
+    find(root.as_ref()?, &mut path)
+}
+
+fn tools_split_size(root: &Option<Node<Panel>>) -> Option<f32> {
+    let (path, tools_in_first) = tools_split_target(root)?;
+    let mut node = root.as_ref()?;
+    for second in &path {
+        let Node::Split { first, second: other, .. } = node else { return None };
+        node = if *second { other } else { first };
+    }
+    let Node::Split { size, .. } = node else { return None };
+    match size {
+        SplitSize::FixedFirst(w) if tools_in_first => Some(*w),
+        SplitSize::FixedSecond(w) if !tools_in_first => Some(*w),
+        _ => None,
+    }
+}
+
+fn node_contains(node: &Node<Panel>, panel: Panel) -> bool {
+    match node {
+        Node::Tabs { panels, .. } => panels.contains(&panel),
+        Node::Stack { entries } => entries.iter().any(|entry| entry.panel == panel),
+        Node::Split { first, second, .. } => node_contains(first, panel) || node_contains(second, panel),
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +579,73 @@ mod tests {
         workspace.set_visible(Panel::Tools, true).unwrap();
         assert!(!workspace.tools_on_right());
         workspace.validate().unwrap();
+    }
+
+    #[test]
+    fn tools_width_resizes_and_clamps_to_panel_limits() {
+        let mut workspace = Workspace::default();
+        assert_eq!(workspace.tools_width(), Some(272.0));
+        workspace.set_tools_width(360.0).unwrap();
+        assert_eq!(workspace.tools_width(), Some(360.0));
+        workspace.set_tools_width(50.0).unwrap();
+        assert_eq!(workspace.tools_width(), Some(TOOLS_MIN_WIDTH));
+        workspace.set_tools_width(900.0).unwrap();
+        assert_eq!(workspace.tools_width(), Some(TOOLS_MAX_WIDTH));
+        // Closed tools still accept a resize so the next open restores it.
+        workspace.set_visible(Panel::Tools, false).unwrap();
+        workspace.set_tools_width(300.0).unwrap();
+        assert!(!workspace.layout.contains(&Panel::Tools));
+        workspace.set_visible(Panel::Tools, true).unwrap();
+        assert_eq!(workspace.tools_width(), Some(300.0));
+    }
+
+    #[test]
+    fn tools_width_targets_innermost_tools_split_not_outer_inspector() {
+        let mut workspace = Workspace {
+            layout: Layout {
+                root: Some(split(
+                    SplitAxis::Horizontal,
+                    SplitSize::FixedSecond(330.0),
+                    split(SplitAxis::Horizontal, SplitSize::FixedFirst(272.0), tabs(Panel::Tools), tabs(Panel::Canvas)),
+                    tabs(Panel::Inspector),
+                )),
+                floating: Vec::new(),
+            },
+            hidden: Vec::new(),
+        };
+        assert_eq!(workspace.tools_width(), Some(272.0));
+        workspace.set_tools_width(300.0).unwrap();
+        assert_eq!(workspace.tools_width(), Some(300.0));
+        let Node::Split { size: SplitSize::FixedSecond(outer), first, .. } = workspace.layout.root.as_ref().unwrap() else {
+            panic!("outer inspector split missing");
+        };
+        assert_eq!(*outer, 330.0, "outer Inspector size must stay put");
+        let Node::Split { size: SplitSize::FixedFirst(inner), .. } = first.as_ref() else {
+            panic!("inner Tools|Canvas split missing");
+        };
+        assert_eq!(*inner, 300.0);
+    }
+
+    #[test]
+    fn tools_width_uses_which_child_holds_tools_not_tools_on_right() {
+        let mut workspace = Workspace::default();
+        workspace.set_tools_on_right(true).unwrap();
+        let (_, tools_in_first) = tools_split_target(&workspace.layout.root).expect("tools split");
+        assert!(!tools_in_first, "Tools on the right is the second child of its split");
+        workspace.set_tools_width(310.0).unwrap();
+        assert_eq!(workspace.tools_width(), Some(310.0));
+    }
+
+    #[test]
+    fn set_tools_width_keeps_closed_tools_closed_when_not_resizable() {
+        let mut workspace = Workspace::default();
+        workspace.apply(Action::Float { panel: Panel::Tools, rect: [10.0, 20.0, 300.0, 400.0] }).unwrap();
+        workspace.set_visible(Panel::Tools, false).unwrap();
+        assert!(!workspace.layout.contains(&Panel::Tools));
+        let before = serde_json::to_value(&workspace).unwrap();
+        assert!(workspace.set_tools_width(300.0).is_err());
+        assert!(!workspace.layout.contains(&Panel::Tools), "failed resize must not leave Tools open");
+        assert_eq!(serde_json::to_value(&workspace).unwrap(), before);
     }
 
     #[test]

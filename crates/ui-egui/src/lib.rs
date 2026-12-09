@@ -1351,16 +1351,12 @@ impl PdfCraftApp {
         let pages = doc.info.pages.len();
         // Acrobat opens straight to the Comments panel when a document has comments.
         // Read mode opens with the panes closed; the rail still opens them (#932). A right panel
-        // the user closed stays closed (#1590).
+        // the user closed stays closed (#1590). Bookmarks open only from the rail / View menu, a
+        // bookmark command, or the document's Initial View (/PageMode /UseOutlines) — never just
+        // because the file happens to have an outline.
         let opening_mode = self.mode_override.unwrap_or(self.default_mode);
         if activate && self.right.is_none() && !self.right_panel_closed && opening_mode != Mode::Read {
-            self.right = if doc.info.annotations.iter().any(|a| a.subtype != "FileAttachment") {
-                Some(RightPanel::Comments)
-            } else if !doc.info.outline.is_empty() {
-                Some(RightPanel::Bookmarks)
-            } else {
-                None
-            };
+            self.right = doc.info.annotations.iter().any(|a| a.subtype != "FileAttachment").then_some(RightPanel::Comments);
         }
         let initial = doc.initial_view();
         self.views.push(DocView::new(id, &doc.info, self.view_defaults));
@@ -2232,6 +2228,19 @@ impl PdfCraftApp {
         self.pending_panel_reveals.push(docking::Panel::Tools);
     }
 
+    /// Hide or show the left tools pane. Width and side stay in the docking layout (#1590-style).
+    pub fn set_left_tools_open(&mut self, open: bool) {
+        self.left_open = open;
+        if open {
+            self.pending_panel_reveals.push(docking::Panel::Tools);
+        }
+    }
+
+    /// Toggle the left tools pane from the mode-bar control.
+    pub fn toggle_left_tools(&mut self) {
+        self.set_left_tools_open(!self.left_open);
+    }
+
     /// Enter a tool from the catalogue, Home, palette or control channel. Organize is a
     /// workspace, so opening its panel also opens the page grid (without toggling it off).
     pub(crate) fn select_tool(&mut self, id: &'static str) {
@@ -2660,7 +2669,16 @@ impl PdfCraftApp {
                 let g = pdfcraft_engine::catalog::group(value).ok_or_else(|| format!("unknown tool {value}"))?;
                 self.select_tool(g.id);
             }
-            ("left", _) => self.left_open = value != "closed",
+            ("left", _) => match value {
+                "closed" | "collapsed" => self.set_left_tools_open(false),
+                "open" | "expanded" => self.set_left_tools_open(true),
+                "toggle" => self.toggle_left_tools(),
+                other => return Err(format!("left must be open, closed, or toggle (got {other})")),
+            },
+            ("tools-width", _) => {
+                let width: f32 = value.parse().map_err(|_| "tools-width must be a number of points")?;
+                self.docking.set_tools_width(width)?;
+            }
             ("home", _) => self.active = None,
             ("dialog", _) => {
                 self.dialog = match value {

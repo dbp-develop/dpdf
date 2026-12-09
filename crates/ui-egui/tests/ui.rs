@@ -136,6 +136,48 @@ fn opening_a_pdf_shows_comments_and_bookmarks() {
     h.get_by_label("Beta section");
 }
 
+/// A PDF that only has bookmarks must not open the Bookmarks pane by itself: that was an
+/// unwanted popup with no prompt. The rail / View menu still opens it on purpose.
+#[test]
+fn opening_a_pdf_with_only_bookmarks_leaves_the_pane_closed() {
+    use pdfcraft_ui_egui::RightPanel;
+    let pdf = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >> endobj
+6 0 obj << /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >> endobj
+7 0 obj << /Title (Only bookmark) /Parent 6 0 R /Dest [3 0 R /Fit] >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+    let mut h = harness(|app| app.open_bytes("outline-only.pdf", None, pdf.to_vec()).expect("opens"));
+    assert_eq!(h.state().right, None, "bookmarks must not open without a user action or /UseOutlines");
+    assert!(h.query_by_label("Only bookmark").is_none());
+    h.get_by_label("Bookmarks").click();
+    h.run_steps(3);
+    assert_eq!(h.state().right, Some(RightPanel::Bookmarks));
+    h.get_by_label("Only bookmark");
+}
+
+#[test]
+fn left_tools_panel_toggles_and_remembers_its_width() {
+    let mut h = harness(|_| {});
+    assert!(h.state().left_open);
+    assert_eq!(h.state().docking.tools_width(), Some(272.0));
+    h.get_by_label("Hide tools panel").click();
+    h.run_steps(3);
+    assert!(!h.state().left_open);
+    h.state_mut().set_option("tools-width", "340").unwrap();
+    h.get_by_label("Show tools panel").click();
+    h.run_steps(3);
+    assert!(h.state().left_open);
+    assert_eq!(h.state().docking.tools_width(), Some(340.0));
+    let saved = h.state().persist();
+    let mut restored = PdfCraftApp::new();
+    restored.restore(&saved);
+    assert!(restored.left_open);
+    assert_eq!(restored.docking.tools_width(), Some(340.0));
+}
+
 /// #1590: side panes the user closed stay closed when PdfCraft restarts and opens another PDF,
 /// even one with comments and bookmarks, which would otherwise open on the Comments panel.
 #[test]

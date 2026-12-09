@@ -506,6 +506,15 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         app.switch_mode(mode, true);
                     }
                 }
+                // Collapse / expand the left tools pane without changing workspace mode. Hidden in
+                // Read mode, which draws no tools pane.
+                if app.mode != Mode::Read {
+                    ui.add_space(8.0);
+                    let tip = if app.left_open { tl!("Hide tools panel") } else { tl!("Show tools panel") };
+                    if icons::button(ui, "panel-left", 32.0, app.left_open, tip).clicked() {
+                        app.toggle_left_tools();
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let has_doc = app.active.is_some();
