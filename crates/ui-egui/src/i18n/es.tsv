@@ -2298,6 +2298,8 @@ action wizard	Start	Iniciar
 	The structure tree has no root kids	El árbol de estructura no tiene hijos en la raíz
 	The document has no language	El documento no tiene idioma
 	The viewer preferences don't display the document title	Las preferencias del visor no muestran el título del documento
+	Encryption doesn't allow accessibility extraction	El cifrado no permite la extracción para accesibilidad
+	Encryption permissions for accessibility extraction can't be read	No se pueden leer los permisos de cifrado para la extracción de accesibilidad
 # What a signature's details say (sign::pdf::WORDINGS).
 	The signature has no valid byte range.	La firma no tiene un intervalo de bytes válido.
 	The signature's byte range does not match the file.	El intervalo de bytes de la firma no se corresponde con el archivo.
