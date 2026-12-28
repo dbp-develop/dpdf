@@ -18,7 +18,7 @@ serde_json = { workspace = true }
 sha2 = "0.11"
 tempfile = "3.27"
 png = "0.18"
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 # Opt-in HTTPS for timestamp servers and online OCSP/CRL (same stack as Help ▸ Check for updates).
 # OS trust store via rustls-native-certs — never rely on ureq's default WebPki roots (panic without the feature).
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "_ring"] }
